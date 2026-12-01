@@ -4,11 +4,14 @@
 // On non-Windows builds a silent pacing backend keeps the whole app buildable/testable.
 
 use std::collections::VecDeque;
+#[cfg(windows)]
+use biquad::Biquad;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
+use std::time::Duration;
+#[cfg(not(windows))]
+use std::time::Instant;
 use crossbeam_queue::ArrayQueue;
 
 use crate::models::Track;
@@ -476,8 +479,7 @@ fn build_cpal(shared: Arc<Shared>) -> Result<cpal::Stream, String> {
 
 #[cfg(windows)]
 fn rebuild_bands(state: &mut CallbackState, gains: [f32; 10], rate: u32) {
-    use biquad::{Biquad, Coefficients, ToHertz};
-    let _ = Biquad::run; // trait stays in scope for the audio callback
+    use biquad::{Coefficients, ToHertz};
     let fs = rate as f32;
     state.bands.clear();
     for (i, f) in EQ_FREQS.iter().enumerate() {
@@ -488,7 +490,7 @@ fn rebuild_bands(state: &mut CallbackState, gains: [f32; 10], rate: u32) {
             _ => biquad::Type::PeakingEQ(gains[i]),
         };
         if let Ok(c) = Coefficients::<f32>::from_params(ty, fs.hz(), f0.hz(), 1.1) {
-            state.bands.push((biquad::DirectForm1::new(c), biquad::DirectForm1::new(c)));
+            state.bands.push((biquad::DirectForm1::<f32>::new(c), biquad::DirectForm1::<f32>::new(c)));
         }
     }
 }

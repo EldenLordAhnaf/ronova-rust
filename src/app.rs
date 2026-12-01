@@ -1260,6 +1260,7 @@ pub async fn rfd_pick_folders() -> Vec<std::path::PathBuf> {
     rfd::AsyncFileDialog::new()
         .pick_folders()
         .await
+        .unwrap_or_default()
         .into_iter()
         .map(|f| f.path().to_path_buf())
         .collect()
