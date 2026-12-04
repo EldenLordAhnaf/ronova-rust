@@ -1,0 +1,121 @@
+name: Build Ronova (Windows installer)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # The installer version always comes from Cargo.toml (must be numeric x.y.z).
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $m = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(\d+\.\d+\.\d+)"' | Select-Object -First 1
+          if (-not $m) { throw "Could not read a numeric x.y.z version from Cargo.toml" }
+          $v = $m.Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "Version: $v"
+
+      - name: Build (release)
+        run: cargo build --release
+        shell: pwsh
+
+      - name: Fetch libmpv-2.dll (for video playback)
+        id: mpv
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $headers = @{ "User-Agent" = "ronova-build" }
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest" -Headers $headers
+          $asset = $rel.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-v3-.*\.7z$" } | Select-Object -First 1
+          if (-not $asset) { throw "no mpv-dev asset found" }
+          Write-Host "Downloading $($asset.name)"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "mpv-dev.7z" -Headers $headers
+          7z x -y mpv-dev.7z -o"mpv-dev" | Out-Null
+          $dll = Get-ChildItem -Recurse -Path "mpv-dev" -Filter "libmpv-2.dll" | Select-Object -First 1
+          if (-not $dll) { throw "libmpv-2.dll not found in archive" }
+          Copy-Item $dll.FullName "dist\libmpv-2.dll"
+          Write-Host "libmpv-2.dll ready"
+
+      - name: Stage files for the installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\ronova.exe dist\ronova.exe
+          Copy-Item README-RUST.md dist\README.txt
+
+      # NSIS ships on the runner image but is not always on PATH, so find it,
+      # and install it if it is missing. This step fails loudly instead of
+      # silently skipping the installer.
+      - name: Locate or install NSIS
+        shell: pwsh
+        run: |
+          $cmd = Get-Command makensis -ErrorAction SilentlyContinue
+          $path = if ($cmd) { $cmd.Source } else { $null }
+          if (-not $path) {
+            foreach ($d in @("C:\Program Files (x86)\NSIS", "C:\Program Files\NSIS")) {
+              if (Test-Path "$d\makensis.exe") { $path = "$d\makensis.exe"; break }
+            }
+          }
+          if (-not $path) {
+            Write-Host "NSIS not found, installing with Chocolatey"
+            choco install nsis -y --no-progress
+            foreach ($d in @("C:\Program Files (x86)\NSIS", "C:\Program Files\NSIS")) {
+              if (Test-Path "$d\makensis.exe") { $path = "$d\makensis.exe"; break }
+            }
+          }
+          if (-not $path) { throw "makensis.exe could not be found or installed" }
+          Write-Host "Using $path"
+          "MAKENSIS=$path" >> $env:GITHUB_ENV
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & $env:MAKENSIS /V2 "/DVERSION=${{ steps.ver.outputs.version }}" installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+          $out = "Ronova-Setup-${{ steps.ver.outputs.version }}.exe"
+          if (-not (Test-Path $out)) { throw "$out was not produced" }
+          Write-Host ("Built {0} ({1:N1} MB)" -f $out, ((Get-Item $out).Length / 1MB))
+
+      # Soft check (does not fail the build): silent install, verify, silent uninstall.
+      - name: Smoke-test installer
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $setup = (Resolve-Path "Ronova-Setup-${{ steps.ver.outputs.version }}.exe").Path
+          $dir = Join-Path $env:RUNNER_TEMP "ronova-install"
+          Start-Process -FilePath $setup -ArgumentList "/S", "/D=$dir" -Wait
+          if (-not (Test-Path "$dir\ronova.exe")) { throw "ronova.exe missing after install" }
+          if (-not (Test-Path "$dir\uninstall.exe")) { throw "uninstall.exe missing after install" }
+          Write-Host "Install OK"
+          Start-Process -FilePath "$dir\uninstall.exe" -ArgumentList "/S", "_?=$dir" -Wait
+          if (Test-Path "$dir\ronova.exe") { throw "ronova.exe still present after uninstall" }
+          Write-Host "Uninstall OK"
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ronova-Installer
+          path: Ronova-Setup-*.exe
+          if-no-files-found: error
+
+      - name: Attach to release (tags only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Ronova-Setup-*.exe
