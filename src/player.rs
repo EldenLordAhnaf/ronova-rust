@@ -49,6 +49,7 @@ pub struct Shared {
     pub duration_ms: AtomicU64,
     vol_bits: AtomicU32,
     eq: Mutex<EqState>,
+    analyse: AtomicBool,
     pub analyser: Mutex<VecDeque<f32>>, // latest FFT_SIZE mono samples, post-EQ
 }
 
@@ -58,6 +59,9 @@ impl Shared {
     }
 
     fn push_analyser(&self, mono: f32) {
+        if !self.analyse.load(Ordering::Relaxed) {
+            return;
+        }
         let mut ring = self.analyser.lock().unwrap();
         if ring.len() >= FFT_SIZE {
             ring.pop_front();
@@ -112,6 +116,7 @@ impl Player {
             duration_ms: AtomicU64::new(0),
             vol_bits: AtomicU32::new((0.8f32).to_bits()),
             eq: Mutex::new(EqState { ver: 0, gains: [0.0; 10], preamp: 0.0 }),
+            analyse: AtomicBool::new(false),
             analyser: Mutex::new(VecDeque::with_capacity(FFT_SIZE)),
         });
         (
@@ -227,6 +232,12 @@ impl Player {
         }
     }
 
+    pub fn set_analyser(&self, enabled: bool) {
+        if self.shared.analyse.swap(enabled, Ordering::Relaxed) && !enabled {
+            self.shared.analyser.lock().unwrap().clear();
+        }
+    }
+
     /// FFT snapshot for the visualizer: (64 log-spaced magnitude bins 0..1, waveform points -1..1).
     pub fn spectrum(&self) -> (Vec<f32>, Vec<f32>) {
         use rustfft::num_complex::Complex;
@@ -245,8 +256,8 @@ impl Player {
                 0.42 - 0.5 * (2.0 * std::f32::consts::PI * x).cos() + 0.08 * (4.0 * std::f32::consts::PI * x).cos();
             *s = Complex::new(s.re * w, s.im * w);
         }
-        let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(FFT_SIZE);
+        static FFT: std::sync::OnceLock<Arc<dyn rustfft::Fft<f32>>> = std::sync::OnceLock::new();
+        let fft = FFT.get_or_init(|| FftPlanner::<f32>::new().plan_fft_forward(FFT_SIZE));
         fft.process(&mut buf);
         let bins = FFT_SIZE / 2;
         let scale = FFT_SIZE as f32 / 4.0;

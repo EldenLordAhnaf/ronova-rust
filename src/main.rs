@@ -6,6 +6,7 @@
 // libmpv, playlists, themes. No network requests, no telemetry.
 
 mod app;
+mod desktop;
 mod library;
 mod models;
 mod neo;
@@ -13,54 +14,24 @@ mod player;
 mod video;
 mod view;
 
-use std::sync::mpsc;
-
-const PORT: u16 = 45117; // single-instance handshake on loopback
-
 fn main() -> iced::Result {
-    // Files handed to us by Windows ("Open with", double-click, drag onto the exe).
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let requests: Vec<library::OpenRequest> = args
-        .iter()
-        .filter_map(|a| library::describe_path(std::path::Path::new(a)))
+    let paths = std::env::args_os().skip(1)
+        .filter_map(|path| std::path::absolute(path).ok())
         .collect();
-
-    if !requests.is_empty() {
-        // Another instance already running? Forward the files and exit.
-        if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", PORT)) {
-            use std::io::Write;
-            let json = serde_json::to_string(&requests).unwrap_or_default();
-            let _ = stream.write_all(json.as_bytes());
+    let (events, receiver) = iced::futures::channel::mpsc::unbounded();
+    match desktop::start(paths, events.clone()) {
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(error) => {
+            desktop::startup_error(&error);
             return Ok(());
         }
     }
 
-    let (tx, rx) = mpsc::channel();
-    for r in requests {
-        let _ = tx.send(r);
-    }
-    // Listen for second instances forwarding their files.
-    std::thread::spawn(move || {
-        use std::io::Read;
-        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", PORT)) {
-            for stream in listener.incoming().flatten() {
-                let mut buf = Vec::new();
-                let stream = stream;
-                if stream.take(1 << 20).read_to_end(&mut buf).is_ok() {
-                    if let Ok(items) = serde_json::from_slice::<Vec<library::OpenRequest>>(&buf) {
-                        for i in items {
-                            let _ = tx.send(i);
-                        }
-                    }
-                }
-            }
-        }
-    });
-
     iced::application("Ronova", app::update, view::view)
         .theme(app::App::iced_theme)
         .subscription(app::subscription)
-        .style(|_s, _t| view::app_style())
+        .style(|app, _theme| view::app_style(app.palette()))
         .default_font(iced::Font::with_name("DejaVu Sans"))
         .font(include_bytes!("../assets/DejaVuSans.ttf").as_slice())
         .window(iced::window::Settings {
@@ -68,11 +39,20 @@ fn main() -> iced::Result {
             min_size: Some(iced::Size::new(980.0, 640.0)),
             resizable: true,
             icon: Some(load_icon()),
-            exit_on_close_request: true,
+            exit_on_close_request: false,
             ..Default::default()
         })
         .centered()
-        .run_with(move || app::App::init(rx))
+        .run_with(move || {
+            #[cfg(windows)]
+            let tray = desktop::tray(events);
+            #[cfg(not(windows))]
+            drop(events);
+            let (app, task) = app::App::init(receiver);
+            #[cfg(windows)]
+            let app = app.with_tray(tray);
+            (app, task)
+        })
 }
 
 fn load_icon() -> iced::window::Icon {

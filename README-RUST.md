@@ -17,9 +17,12 @@ audio, **biquad** for the 10-band EQ, **rustfft** for the visualizers,
   markers, fullscreen. `libmpv-2.dll` ships inside the installer.
 - Drag & drop folders, "Open with Ronova" (installer registers file associations),
   single-instance file handoff
-- Neumorphic "soft UI" look (raised/pressed surfaces, vector icons) in seven themes:
-  Neo Dark, Neo Light, Catppuccin Mocha, Dracula, Tokyo Night, Nord, OLED Glass.
-  The look is tunable in `src/neo.rs` (shadow distance, blur, corner radii).
+- Catppuccin Mocha by default, with six alternate themes. Library cards and panels
+  use flat, layered surfaces, with softer depth on playback controls. Existing
+  libraries retain their saved theme.
+- Closing the Windows window hides it in the system tray by default. Music keeps
+  playing and video pauses. Use **Show Ronova**, **Play / Pause** for music, or
+  **Quit** from the tray menu. Change **Close to system tray** in Settings.
 
 ## Playback bugs fixed vs. the original Electron version
 
@@ -29,11 +32,21 @@ audio, **biquad** for the 10-band EQ, **rustfft** for the visualizers,
 - Previous always navigates back; shuffle history only holds real tracks
 - Broken files can no longer make the player skip in circles (bounded error streak)
 
-## Build locally (Windows, Rust 1.75+)
+## Build locally (Windows, stable Rust)
 
 ```
-cargo run            # dev
-cargo build --release
+cargo run --locked
+cargo test --locked
+cargo build --release --locked
+```
+
+Video requires a libmpv client API v2 DLL beside the executable on Windows.
+On Linux, Ronova can also load `libmpv.so.2` from the system library path. To
+smoke-test MP4 rendering without the GUI on Linux, set `RONOVA_TEST_VIDEO` to
+the absolute path of a video that's at least five seconds long and run:
+
+```sh
+cargo test --locked load_render_seek_and_close -- --ignored
 ```
 
 ## Build with GitHub Actions
@@ -57,6 +70,11 @@ The build fails if the installer cannot be produced.
 
 - Add a folder (Settings → Add folder, or drag one into the window). Files are never
   copied; Ronova stores paths and tags in SQLite at `%APPDATA%\ronova\library.db`.
+- In Windows Explorer, use **Open with → Ronova** to open media in the existing
+  window, including from the tray. Selecting multiple songs queues them.
+  Video selections play in order, followed by any songs from a mixed selection.
+- Select the track title in the playback bar to see Now Playing with
+  lyrics and the visualizer.
 - Lyrics: put `song.lrc` next to `song.flac` and rescan. Subtitles: `movie.srt` /
   `.vtt` next to the video load automatically.
 - Video keys: Space/K play, ←/→ seek 5s, J/L seek 10s, M mute, B add marker, Esc close.

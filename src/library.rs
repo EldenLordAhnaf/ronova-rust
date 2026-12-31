@@ -100,16 +100,8 @@ impl Db {
     pub fn del_videos(&self, ids: &[String]) -> rusqlite::Result<()> { self.del_many("videos", ids) }
     pub fn del_playlists(&self, ids: &[String]) -> rusqlite::Result<()> { self.del_many("playlists", ids) }
 
-    pub fn all_art(&self) -> HashMap<String, Vec<u8>> {
-        let mut out = HashMap::new();
-        if let Ok(mut stmt) = self.conn.prepare("SELECT id, data FROM art") {
-            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))) {
-                for row in rows.flatten() {
-                    out.insert(row.0, row.1);
-                }
-            }
-        }
-        out
+    pub fn art(&self, key: &str) -> Option<Vec<u8>> {
+        self.conn.query_row("SELECT data FROM art WHERE id = ?1", [key], |row| row.get(0)).ok()
     }
 
     pub fn put_art(&self, arts: &HashMap<String, Vec<u8>>) -> rusqlite::Result<()> {
@@ -350,6 +342,83 @@ fn art_to_jpeg(data: &[u8]) -> Result<Vec<u8>, String> {
 
 // ------------------------------------------------------------- misc ---
 
+pub struct AlbumGroup {
+    pub key: String,
+    pub name: String,
+    pub artist: String,
+    pub year: Option<i64>,
+    pub art_key: Option<String>,
+    pub tracks: Vec<usize>,
+}
+
+pub struct ArtistGroup {
+    pub name: String,
+    pub art_key: Option<String>,
+    pub count: usize,
+    pub albums: Vec<usize>,
+}
+
+pub struct LibraryIndex {
+    pub albums: Vec<AlbumGroup>,
+    pub artists: Vec<ArtistGroup>,
+    pub songs: Vec<usize>,
+    pub track_ids: HashMap<String, usize>,
+}
+
+impl LibraryIndex {
+    pub fn new(tracks: &[Track]) -> Self {
+        let mut albums = HashMap::new();
+        for (index, track) in tracks.iter().enumerate() {
+            let key = album_key(&track.album_artist, &track.album);
+            let album = albums.entry(key.clone()).or_insert_with(|| AlbumGroup {
+                key,
+                name: track.album.clone(),
+                artist: track.album_artist.clone(),
+                year: track.year,
+                art_key: None,
+                tracks: Vec::new(),
+            });
+            album.tracks.push(index);
+            if album.art_key.is_none() {
+                album.art_key.clone_from(&track.art_key);
+            }
+        }
+        let mut albums: Vec<_> = albums.into_values().collect();
+        for album in &mut albums {
+            album.tracks.sort_by(|&left, &right| {
+                let a = &tracks[left];
+                let b = &tracks[right];
+                a.disc.unwrap_or(1).cmp(&b.disc.unwrap_or(1))
+                    .then_with(|| a.no.unwrap_or(999).cmp(&b.no.unwrap_or(999)))
+                    .then_with(|| a.title.cmp(&b.title))
+            });
+        }
+        albums.sort_by_cached_key(|album| (album.name.to_lowercase(), album.key.clone()));
+
+        let mut artists = HashMap::new();
+        for (index, album) in albums.iter().enumerate() {
+            let artist = artists.entry(album.artist.clone()).or_insert_with(|| ArtistGroup {
+                name: album.artist.clone(),
+                art_key: None,
+                count: 0,
+                albums: Vec::new(),
+            });
+            artist.count += album.tracks.len();
+            artist.albums.push(index);
+            if artist.art_key.is_none() {
+                artist.art_key.clone_from(&album.art_key);
+            }
+        }
+        let mut artists: Vec<_> = artists.into_values().collect();
+        artists.sort_by_cached_key(|artist| artist.name.to_lowercase());
+
+        let mut songs: Vec<_> = (0..tracks.len()).collect();
+        songs.sort_by_cached_key(|&index| tracks[index].title.to_lowercase());
+        let track_ids = tracks.iter().enumerate().map(|(i, track)| (track.id.clone(), i)).collect();
+        Self { albums, artists, songs, track_ids }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct OpenRequest {
     pub path: String,
@@ -362,7 +431,10 @@ pub struct OpenRequest {
 pub fn describe_path(p: &Path) -> Option<OpenRequest> {
     let ext = ext_of(p);
     if !is_audio(&ext) && !is_video(&ext) { return None; }
-    std::fs::metadata(p).ok()?;
+    if !p.is_file() {
+        return None;
+    }
+    let p = std::path::absolute(p).ok()?;
     Some(OpenRequest {
         path: p.to_string_lossy().to_string(),
         kind: if is_video(&ext) { "video" } else { "audio" }.into(),
@@ -374,7 +446,10 @@ pub fn describe_path(p: &Path) -> Option<OpenRequest> {
 pub fn reveal_in_folder(path: &str) {
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer").arg("/select,").arg(path).spawn();
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer")
+            .raw_arg(format!("/select,\"{path}\""))
+            .spawn();
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -410,7 +485,7 @@ mod tests {
         let mut arts = HashMap::new();
         arts.insert("a::al".to_string(), vec![1u8, 2, 3]);
         db.put_art(&arts).unwrap();
-        assert_eq!(db.all_art()["a::al"], vec![1, 2, 3]);
+        assert_eq!(db.art("a::al"), Some(vec![1, 2, 3]));
 
         db.kv_set("settings", &Settings::default()).unwrap();
         let s: Settings = db.kv_get("settings").unwrap();

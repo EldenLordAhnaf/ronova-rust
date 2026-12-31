@@ -76,6 +76,8 @@ pub struct Settings {
     pub eq: [f32; 10],
     pub preamp: f32,
     pub theme_id: String,
+    #[serde(default = "default_close_to_tray")]
+    pub close_to_tray: bool,
     pub dsp_id: String,
     pub viz_id: String,
     pub shuffle: bool,
@@ -95,7 +97,8 @@ impl Default for Settings {
             volume: 0.8,
             eq: [0.0; 10],
             preamp: 0.0,
-            theme_id: "theme-neo-dark".into(),
+            theme_id: DEFAULT_THEME.into(),
+            close_to_tray: default_close_to_tray(),
             dsp_id: "dsp-flat".into(),
             viz_id: "viz-mesh".into(),
             shuffle: false,
@@ -114,48 +117,186 @@ impl Default for Repeat {
 
 pub const EQ_FREQS: [f32; 10] = [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
 
+fn default_close_to_tray() -> bool {
+    cfg!(windows)
+}
+
+pub const DEFAULT_THEME: &str = "theme-catppuccin-mocha";
+
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    pub base: iced::Color,
+    pub mantle: iced::Color,
+    pub crust: iced::Color,
+    pub surface: iced::Color,
+    pub surface_high: iced::Color,
+    pub text: iced::Color,
+    pub text_muted: iced::Color,
+    pub secondary: iced::Color,
+    pub primary: iced::Color,
+    pub info: iced::Color,
+    pub warning: iced::Color,
+    pub success: iced::Color,
+    pub danger: iced::Color,
+    pub on_primary: iced::Color,
+}
+
+const fn rgb(rgb: u32) -> iced::Color {
+    iced::Color {
+        r: ((rgb >> 16) & 255) as f32 / 255.0,
+        g: ((rgb >> 8) & 255) as f32 / 255.0,
+        b: (rgb & 255) as f32 / 255.0,
+        a: 1.0,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ThemeDef {
     pub id: &'static str,
     pub name: &'static str,
-    pub colors: [&'static str; 13],
+    pub palette: Palette,
 }
 
 pub const BUILTIN_THEMES: [ThemeDef; 7] = [
     ThemeDef {
         id: "theme-neo-dark",
         name: "Neo Dark",
-        colors: ["#2b2e3b", "#242733", "#1c1e2a", "#343848", "#41465a", "#e4e7f5", "#9aa0b8", "#8f94fb", "#a9a4ff", "#6cc4f0", "#f2a65a", "#7ed6a0", "#ef6f7e"],
+        palette: Palette {
+            base: rgb(0x2b2e3b),
+            mantle: rgb(0x242733),
+            crust: rgb(0x1c1e2a),
+            surface: rgb(0x343848),
+            surface_high: rgb(0x41465a),
+            text: rgb(0xe4e7f5),
+            text_muted: rgb(0x9aa0b8),
+            secondary: rgb(0x8f94fb),
+            primary: rgb(0xa9a4ff),
+            info: rgb(0x6cc4f0),
+            warning: rgb(0xf2a65a),
+            success: rgb(0x7ed6a0),
+            danger: rgb(0xef6f7e),
+            on_primary: rgb(0x1c1e2a),
+        },
     },
     ThemeDef {
         id: "theme-neo-light",
         name: "Neo Light",
-        colors: ["#e0e5ec", "#d5dbe5", "#f4f6fa", "#d1d8e2", "#c3cbd8", "#3d4455", "#6b7589", "#5b6bd6", "#6c5ce7", "#3b8fd6", "#e08a3c", "#2e9e6b", "#d9534f"],
+        palette: Palette {
+            base: rgb(0xe0e5ec),
+            mantle: rgb(0xd5dbe5),
+            crust: rgb(0xf4f6fa),
+            surface: rgb(0xd1d8e2),
+            surface_high: rgb(0xc3cbd8),
+            text: rgb(0x3d4455),
+            text_muted: rgb(0x4f596e),
+            secondary: rgb(0x5b6bd6),
+            primary: rgb(0x5041bb),
+            info: rgb(0x3b8fd6),
+            warning: rgb(0xe08a3c),
+            success: rgb(0x2e9e6b),
+            danger: rgb(0xa83143),
+            on_primary: rgb(0xffffff),
+        },
     },
     ThemeDef {
         id: "theme-catppuccin-mocha",
         name: "Catppuccin Mocha",
-        colors: ["#1e1e2e", "#181825", "#11111b", "#313244", "#45475a", "#cdd6f4", "#a6adc8", "#b4befe", "#cba6f7", "#74c7ec", "#fab387", "#a6e3a1", "#e06c75"],
+        palette: Palette {
+            base: rgb(0x1e1e2e),
+            mantle: rgb(0x181825),
+            crust: rgb(0x11111b),
+            surface: rgb(0x313244),
+            surface_high: rgb(0x45475a),
+            text: rgb(0xcdd6f4),
+            text_muted: rgb(0xa6adc8),
+            secondary: rgb(0xb4befe),
+            primary: rgb(0xcba6f7),
+            info: rgb(0x74c7ec),
+            warning: rgb(0xfab387),
+            success: rgb(0xa6e3a1),
+            danger: rgb(0xf38ba8),
+            on_primary: rgb(0x11111b),
+        },
     },
     ThemeDef {
         id: "theme-dracula",
         name: "Dracula",
-        colors: ["#282a36", "#21222c", "#191a21", "#343746", "#44475a", "#f8f8f2", "#bdc2d6", "#bd93f9", "#ff79c6", "#8be9fd", "#ffb86c", "#50fa7b", "#ff5555"],
+        palette: Palette {
+            base: rgb(0x282a36),
+            mantle: rgb(0x21222c),
+            crust: rgb(0x191a21),
+            surface: rgb(0x343746),
+            surface_high: rgb(0x44475a),
+            text: rgb(0xf8f8f2),
+            text_muted: rgb(0xbdc2d6),
+            secondary: rgb(0xbd93f9),
+            primary: rgb(0xff79c6),
+            info: rgb(0x8be9fd),
+            warning: rgb(0xffb86c),
+            success: rgb(0x50fa7b),
+            danger: rgb(0xff5555),
+            on_primary: rgb(0x191a21),
+        },
     },
     ThemeDef {
         id: "theme-tokyo-night",
         name: "Tokyo Night",
-        colors: ["#1a1b26", "#16161e", "#101014", "#292e42", "#3b4261", "#c0caf5", "#9aa5ce", "#7aa2f7", "#bb9af7", "#7dcfff", "#ff9e64", "#9ece6a", "#f7768e"],
+        palette: Palette {
+            base: rgb(0x1a1b26),
+            mantle: rgb(0x16161e),
+            crust: rgb(0x101014),
+            surface: rgb(0x292e42),
+            surface_high: rgb(0x3b4261),
+            text: rgb(0xc0caf5),
+            text_muted: rgb(0x9aa5ce),
+            secondary: rgb(0x7aa2f7),
+            primary: rgb(0xbb9af7),
+            info: rgb(0x7dcfff),
+            warning: rgb(0xff9e64),
+            success: rgb(0x9ece6a),
+            danger: rgb(0xf7768e),
+            on_primary: rgb(0x101014),
+        },
     },
     ThemeDef {
         id: "theme-nord",
         name: "Nord",
-        colors: ["#2e3440", "#292e39", "#242933", "#3b4252", "#434c5e", "#eceff4", "#d8dee9", "#88c0d0", "#b48ead", "#81a1c1", "#d08770", "#a3be8c", "#bf616a"],
+        palette: Palette {
+            base: rgb(0x2e3440),
+            mantle: rgb(0x292e39),
+            crust: rgb(0x242933),
+            surface: rgb(0x3b4252),
+            surface_high: rgb(0x434c5e),
+            text: rgb(0xeceff4),
+            text_muted: rgb(0xd8dee9),
+            secondary: rgb(0x88c0d0),
+            primary: rgb(0xb48ead),
+            info: rgb(0x81a1c1),
+            warning: rgb(0xd08770),
+            success: rgb(0xa3be8c),
+            danger: rgb(0xbf616a),
+            on_primary: rgb(0x242933),
+        },
     },
     ThemeDef {
         id: "theme-oled-glass",
         name: "OLED Glass",
-        colors: ["#000000", "#07070a", "#000000", "#16161d", "#23232e", "#e6e6f0", "#9a9ab0", "#b4befe", "#cba6f7", "#74c7ec", "#fab387", "#a6e3a1", "#e06c75"],
+        palette: Palette {
+            base: rgb(0x000000),
+            mantle: rgb(0x07070a),
+            crust: rgb(0x000000),
+            surface: rgb(0x16161d),
+            surface_high: rgb(0x23232e),
+            text: rgb(0xe6e6f0),
+            text_muted: rgb(0x9a9ab0),
+            secondary: rgb(0xb4befe),
+            primary: rgb(0xcba6f7),
+            info: rgb(0x74c7ec),
+            warning: rgb(0xfab387),
+            success: rgb(0xa6e3a1),
+            danger: rgb(0xe06c75),
+            on_primary: rgb(0x000000),
+        },
     },
 ];
 
@@ -189,19 +330,8 @@ pub const BUILTIN_VIZ: [VizDef; 3] = [
 
 // ---------- helpers ----------
 
-pub fn hex_to_color(h: &str) -> Option<iced::Color> {
-    let h = h.trim().trim_start_matches('#');
-    if h.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&h[0..2], 16).ok()? as f32 / 255.0;
-    let g = u8::from_str_radix(&h[2..4], 16).ok()? as f32 / 255.0;
-    let b = u8::from_str_radix(&h[4..6], 16).ok()? as f32 / 255.0;
-    Some(iced::Color::from_rgba8((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8, 1.0))
-}
-
 pub fn theme_by_id(id: &str) -> &'static ThemeDef {
-    BUILTIN_THEMES.iter().find(|t| t.id == id).unwrap_or(&BUILTIN_THEMES[0])
+    BUILTIN_THEMES.iter().find(|t| t.id == id).unwrap_or(&BUILTIN_THEMES[2])
 }
 
 pub fn fmt_time(s: f64) -> String {
@@ -213,5 +343,21 @@ pub fn fmt_time(s: f64) -> String {
         format!("{}:{:02}:{:02}", h, m, sec)
     } else {
         format!("{}:{:02}", m, sec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_settings_use_mocha_and_existing_settings_keep_their_theme() {
+        assert_eq!(Settings::default().theme_id, "theme-catppuccin-mocha");
+        let mut saved = serde_json::to_value(Settings::default()).unwrap();
+        saved.as_object_mut().unwrap().remove("close_to_tray");
+        saved["theme_id"] = "theme-neo-light".into();
+        let restored: Settings = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.theme_id, "theme-neo-light");
+        assert_eq!(restored.close_to_tray, cfg!(windows));
     }
 }

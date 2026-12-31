@@ -1,32 +1,20 @@
-// Neumorphic ("soft UI") design system for Ronova.
-//
-// Everything here derives its colours from the active theme's palette (see
-// `view::col`), so all themes get the same soft look automatically:
-//
-//   * surfaces share ONE colour (palette index 0) with the window background
-//   * raised things = a light shadow top-left + a dark shadow bottom-right
-//   * pressed / selected things = a concave (inset) gradient
-//
-// iced 0.13 only supports a single shadow per widget, so a "raised" element is
-// two nested containers (one per shadow). The tiny-skia renderer draws shadows
-// on the CPU, so keep BLUR modest and don't put shadows on long lists.
-//
-// Tuning: change the constants below and rebuild.
+// Shared Material-style surfaces and controls, with softer elevation for playback.
+// Tiny-skia draws the shadows on the CPU, so long lists use flat surfaces.
 
 use iced::widget::{button, canvas, container, scrollable, slider, text_input};
 use iced::{gradient, Background, Border, Color, Element, Gradient, Length, Padding, Point, Radians, Shadow, Size, Vector};
 
 use crate::app::Msg;
-use crate::view::col;
+use crate::models::Palette;
 
 type E<'a> = Element<'a, Msg>;
 
 // ------------------------------------------------------------ tuning knobs ---
 
 /// Corner radius of big panels (sidebar, dock, settings sections).
-pub const R_PANEL: f32 = 24.0;
+pub const R_PANEL: f32 = 18.0;
 /// Corner radius of cards (albums, artists, playlists).
-pub const R_CARD: f32 = 20.0;
+pub const R_CARD: f32 = 14.0;
 /// Corner radius of pills / inputs.
 pub const R_CTRL: f32 = 14.0;
 /// How far the shadows are pushed away from the surface, in px.
@@ -54,22 +42,22 @@ fn luma(c: Color) -> f32 {
 }
 
 /// The one surface colour everything is cut from.
-pub fn surface() -> Color {
-    col(0)
+pub fn surface(p: &'static Palette) -> Color {
+    p.base
 }
 
-pub fn is_light() -> bool {
-    luma(surface()) > 0.55
+pub fn is_light(p: &'static Palette) -> bool {
+    luma(surface(p)) > 0.55
 }
 
-pub fn accent() -> Color {
-    col(8)
+pub fn accent(p: &'static Palette) -> Color {
+    p.primary
 }
 
 /// Shadow colour for the lower-right edge.
-pub fn shade_dark() -> Color {
-    let s = surface();
-    if is_light() {
+pub fn shade_dark(p: &'static Palette) -> Color {
+    let s = surface(p);
+    if is_light(p) {
         mix(s, Color::from_rgb(0.40, 0.47, 0.60), 0.55)
     } else {
         mix(s, Color::BLACK, 0.55)
@@ -77,9 +65,9 @@ pub fn shade_dark() -> Color {
 }
 
 /// Highlight colour for the upper-left edge.
-pub fn shade_light() -> Color {
-    let s = surface();
-    if is_light() {
+pub fn shade_light(p: &'static Palette) -> Color {
+    let s = surface(p);
+    if is_light(p) {
         Color::WHITE
     } else {
         mix(s, Color::WHITE, 0.085)
@@ -87,8 +75,8 @@ pub fn shade_light() -> Color {
 }
 
 /// Slightly darker than the surface: slider rails, input wells.
-pub fn groove() -> Color {
-    mix(surface(), shade_dark(), 0.45)
+pub fn groove(p: &'static Palette) -> Color {
+    mix(surface(p), shade_dark(p), 0.45)
 }
 
 fn grad(angle_deg: f32, from: Color, to: Color) -> Background {
@@ -98,13 +86,13 @@ fn grad(angle_deg: f32, from: Color, to: Color) -> Background {
 }
 
 /// Gently bulging surface: light top-left, dark bottom-right.
-fn convex() -> Background {
-    grad(135.0, mix(surface(), shade_light(), 0.55), mix(surface(), shade_dark(), 0.20))
+fn convex(p: &'static Palette) -> Background {
+    grad(135.0, mix(surface(p), shade_light(p), 0.55), mix(surface(p), shade_dark(p), 0.20))
 }
 
 /// Pressed-in surface: dark top-left, light bottom-right.
-fn concave() -> Background {
-    grad(135.0, mix(surface(), shade_dark(), 0.38), mix(surface(), shade_light(), 0.50))
+fn concave(p: &'static Palette) -> Background {
+    grad(135.0, mix(surface(p), shade_dark(p), 0.38), mix(surface(p), shade_light(p), 0.50))
 }
 
 fn shadow(color: Color, dir: f32, depth: f32) -> Shadow {
@@ -121,51 +109,51 @@ fn rounded(r: f32) -> Border {
 
 // -------------------------------------------------------------- containers ---
 
-fn raised_outer(r: f32, depth: f32) -> container::Style {
+fn raised_outer(p: &'static Palette, r: f32, depth: f32) -> container::Style {
     container::Style {
-        background: Some(Background::Color(surface())),
+        background: Some(Background::Color(surface(p))),
         border: rounded(r),
-        shadow: shadow(shade_dark(), 1.0, depth),
+        shadow: shadow(shade_dark(p), 1.0, depth),
         ..Default::default()
     }
 }
 
-fn raised_inner(r: f32, depth: f32) -> container::Style {
+fn raised_inner(p: &'static Palette, r: f32, depth: f32) -> container::Style {
     container::Style {
-        background: Some(convex()),
+        background: Some(convex(p)),
         border: rounded(r),
-        shadow: shadow(shade_light(), -1.0, depth),
+        shadow: shadow(shade_light(p), -1.0, depth),
         ..Default::default()
     }
 }
 
-pub fn inset_style(r: f32) -> container::Style {
+pub fn inset_style(p: &'static Palette, r: f32) -> container::Style {
     container::Style {
-        background: Some(concave()),
-        border: Border { radius: r.into(), width: 1.0, color: with_alpha(shade_dark(), 0.25) },
+        background: Some(concave(p)),
+        border: Border { radius: r.into(), width: 1.0, color: with_alpha(shade_dark(p), 0.25) },
         ..Default::default()
     }
 }
 
 /// A raised (embossed) block that shrinks to its content.
-pub fn raised<'a>(content: impl Into<E<'a>>, radius: f32, depth: f32) -> E<'a> {
-    raised_sized(content, radius, depth, Length::Shrink, Length::Shrink)
+pub fn raised<'a>(p: &'static Palette, content: impl Into<E<'a>>, radius: f32, depth: f32) -> E<'a> {
+    raised_sized(p, content, radius, depth, Length::Shrink, Length::Shrink)
 }
 
 /// A raised block with explicit size. `depth` scales distance and blur (1.0 = full).
-pub fn raised_sized<'a>(content: impl Into<E<'a>>, radius: f32, depth: f32, w: Length, h: Length) -> E<'a> {
-    let inner = container(content).width(w).height(h).style(move |_| raised_inner(radius, depth));
-    container(inner).width(w).height(h).style(move |_| raised_outer(radius, depth)).into()
+pub fn raised_sized<'a>(p: &'static Palette, content: impl Into<E<'a>>, radius: f32, depth: f32, w: Length, h: Length) -> E<'a> {
+    let inner = container(content).width(w).height(h).style(move |_| raised_inner(p, radius, depth));
+    container(inner).width(w).height(h).style(move |_| raised_outer(p, radius, depth)).into()
 }
 
 /// A pressed-in well.
-pub fn inset<'a>(content: impl Into<E<'a>>, radius: f32, w: Length, h: Length) -> E<'a> {
-    container(content).width(w).height(h).style(move |_| inset_style(radius)).into()
+pub fn inset<'a>(p: &'static Palette, content: impl Into<E<'a>>, radius: f32, w: Length, h: Length) -> E<'a> {
+    container(content).width(w).height(h).style(move |_| inset_style(p, radius)).into()
 }
 
 /// Soft dimmed overlay behind modals and the full player.
-pub fn veil() -> container::Style {
-    container::Style { background: Some(Background::Color(with_alpha(surface(), 0.965))), ..Default::default() }
+pub fn veil(p: &'static Palette) -> container::Style {
+    container::Style { background: Some(Background::Color(with_alpha(surface(p), 0.965))), ..Default::default() }
 }
 
 // ----------------------------------------------------------------- buttons ---
@@ -176,87 +164,78 @@ fn disabled_text(c: Color) -> Color {
 
 /// Transparent button that lives inside a raised wrapper (cards, round buttons).
 /// Hover brightens a touch, pressed turns concave.
-pub fn ghost(status: button::Status, radius: f32) -> button::Style {
-    let text = col(5);
+pub fn ghost(p: &'static Palette, status: button::Status, radius: f32) -> button::Style {
+    let text = p.text;
     match status {
         button::Status::Active => button::Style { text_color: text, border: rounded(radius), ..Default::default() },
         button::Status::Hovered => button::Style {
-            background: Some(Background::Color(with_alpha(shade_light(), 0.35))),
+            background: Some(Background::Color(with_alpha(shade_light(p), 0.35))),
             text_color: text,
             border: rounded(radius),
             ..Default::default()
         },
         button::Status::Pressed => button::Style {
-            background: Some(concave()),
+            background: Some(concave(p)),
             text_color: text,
-            border: Border { radius: radius.into(), width: 1.0, color: with_alpha(shade_dark(), 0.25) },
+            border: Border { radius: radius.into(), width: 1.0, color: with_alpha(shade_dark(p), 0.25) },
             ..Default::default()
         },
         button::Status::Disabled => button::Style { text_color: disabled_text(text), border: rounded(radius), ..Default::default() },
     }
 }
 
-/// Accent-coloured action button with a single tinted shadow (no wrapper needed).
-pub fn accent_btn(status: button::Status, radius: f32) -> button::Style {
-    let a = accent();
-    let on_accent = col(2);
-    let up = grad(135.0, mix(a, Color::WHITE, 0.22), mix(a, Color::BLACK, 0.12));
-    let down = grad(135.0, mix(a, Color::BLACK, 0.18), mix(a, Color::WHITE, 0.12));
-    let lift = Shadow {
-        color: with_alpha(mix(a, Color::BLACK, 0.55), 0.55),
-        offset: Vector::new(3.0, 4.0),
-        blur_radius: 10.0,
+/// Filled primary action with a theme-specific foreground.
+pub fn accent_btn(p: &'static Palette, status: button::Status, radius: f32) -> button::Style {
+    let fill = match status {
+        button::Status::Active => p.primary,
+        button::Status::Hovered => mix(p.primary, p.on_primary, 0.09),
+        button::Status::Pressed => mix(p.primary, p.on_primary, 0.15),
+        button::Status::Disabled => p.surface_high,
     };
-    match status {
-        button::Status::Active => button::Style { background: Some(up), text_color: on_accent, border: rounded(radius), shadow: lift },
-        button::Status::Hovered => button::Style {
-            background: Some(grad(135.0, mix(a, Color::WHITE, 0.32), mix(a, Color::BLACK, 0.06))),
-            text_color: on_accent,
-            border: rounded(radius),
-            shadow: lift,
-        },
-        button::Status::Pressed => button::Style { background: Some(down), text_color: on_accent, border: rounded(radius), shadow: Shadow::default() },
-        button::Status::Disabled => button::Style {
-            background: Some(Background::Color(with_alpha(a, 0.35))),
-            text_color: disabled_text(on_accent),
-            border: rounded(radius),
-            shadow: Shadow::default(),
-        },
+    button::Style {
+        background: Some(Background::Color(fill)),
+        text_color: if status == button::Status::Disabled { p.text_muted } else { p.on_primary },
+        border: rounded(radius),
+        ..Default::default()
     }
 }
 
-/// Sidebar navigation item: selected = pressed in.
-pub fn nav_btn(status: button::Status, active: bool) -> button::Style {
-    let r = R_CTRL;
-    if active {
-        return button::Style {
-            background: Some(concave()),
-            text_color: accent(),
-            border: Border { radius: r.into(), width: 1.0, color: with_alpha(shade_dark(), 0.25) },
-            ..Default::default()
-        };
+pub fn panel(color: Color, radius: f32) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(color)),
+        border: rounded(radius),
+        ..Default::default()
     }
-    let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+}
+
+pub fn nav_btn(p: &'static Palette, status: button::Status, active: bool) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let color = match (active, hovered) {
+        (true, true) => Some(mix(p.surface_high, p.primary, 0.16)),
+        (true, false) => Some(p.surface_high),
+        (false, true) => Some(p.surface),
+        (false, false) => None,
+    };
     button::Style {
-        background: hover.then(|| Background::Color(with_alpha(shade_light(), 0.30))),
-        text_color: col(6),
-        border: rounded(r),
+        background: color.map(Background::Color),
+        text_color: if active { p.primary } else { p.text_muted },
+        border: rounded(R_CTRL),
         ..Default::default()
     }
 }
 
 /// Plain flat button (list actions, text links).
-pub fn flat_btn(status: button::Status) -> button::Style {
-    let text = col(5);
+pub fn flat_btn(p: &'static Palette, status: button::Status) -> button::Style {
+    let text = p.text;
     match status {
         button::Status::Hovered => button::Style {
-            background: Some(Background::Color(with_alpha(shade_light(), 0.30))),
+            background: Some(Background::Color(with_alpha(shade_light(p), 0.30))),
             text_color: text,
             border: rounded(10.0),
             ..Default::default()
         },
         button::Status::Pressed => button::Style {
-            background: Some(concave()),
+            background: Some(concave(p)),
             text_color: text,
             border: rounded(10.0),
             ..Default::default()
@@ -266,47 +245,56 @@ pub fn flat_btn(status: button::Status) -> button::Style {
     }
 }
 
-/// Raised pill button with a text/content label.
-pub fn pill<'a>(label: impl Into<E<'a>>, msg: Option<Msg>, padding: impl Into<Padding>) -> E<'a> {
-    raised(
-        button(label).on_press_maybe(msg).padding(padding).style(|_, s| ghost(s, R_CTRL)),
-        R_CTRL,
-        0.55,
-    )
+/// Tonal secondary action.
+pub fn pill<'a>(p: &'static Palette, label: impl Into<E<'a>>, msg: Option<Msg>, padding: impl Into<Padding>) -> E<'a> {
+    button(label)
+        .on_press_maybe(msg)
+        .padding(padding)
+        .style(move |_, status| {
+            let mut style = flat_btn(p, status);
+            if status == button::Status::Active {
+                style.background = Some(Background::Color(p.surface_high));
+            }
+            style
+        })
+        .into()
 }
 
 /// Circular raised button holding `content` (usually an icon).
-pub fn round_btn<'a>(content: impl Into<E<'a>>, msg: Option<Msg>, size: f32, depth: f32) -> E<'a> {
+pub fn round_btn<'a>(p: &'static Palette, content: impl Into<E<'a>>, msg: Option<Msg>, size: f32, depth: f32) -> E<'a> {
     let r = size / 2.0;
-    raised(
+    raised(p,
         button(container(content).center_x(Length::Fill).center_y(Length::Fill))
             .on_press_maybe(msg)
             .width(Length::Fixed(size))
             .height(Length::Fixed(size))
             .padding(0)
-            .style(move |_, s| ghost(s, r)),
+            .style(move |_, s| ghost(p, s, r)),
         r,
         depth,
     )
 }
 
 /// Circular accent button (play / pause).
-pub fn round_accent<'a>(content: impl Into<E<'a>>, msg: Option<Msg>, size: f32) -> E<'a> {
+pub fn round_accent<'a>(p: &'static Palette, content: impl Into<E<'a>>, msg: Option<Msg>, size: f32) -> E<'a> {
     let r = size / 2.0;
-    raised(
-        button(container(content).center_x(Length::Fill).center_y(Length::Fill))
-            .on_press_maybe(msg)
-            .width(Length::Fixed(size))
-            .height(Length::Fixed(size))
-            .padding(0)
-            .style(move |_, s| accent_btn(s, r)),
-        r,
-        0.75,
-    )
+    button(container(content).center_x(Length::Fill).center_y(Length::Fill))
+        .on_press_maybe(msg)
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .padding(0)
+        .style(move |_, status| {
+            let mut style = accent_btn(p, status, r);
+            if status == button::Status::Active {
+                style.shadow = shadow(with_alpha(shade_dark(p), 0.65), 1.0, 0.65);
+            }
+            style
+        })
+        .into()
 }
 
 /// Circular toggle: pressed in when on, raised when off.
-pub fn round_toggle<'a>(content: impl Into<E<'a>>, on: bool, msg: Msg, size: f32) -> E<'a> {
+pub fn round_toggle<'a>(p: &'static Palette, content: impl Into<E<'a>>, on: bool, msg: Msg, size: f32) -> E<'a> {
     let r = size / 2.0;
     let b = button(container(content).center_x(Length::Fill).center_y(Length::Fill))
         .on_press(msg)
@@ -314,74 +302,43 @@ pub fn round_toggle<'a>(content: impl Into<E<'a>>, on: bool, msg: Msg, size: f32
         .height(Length::Fixed(size))
         .padding(0);
     if on {
-        inset(b.style(move |_, s| flat_toggle_on(s, r)), r, Length::Shrink, Length::Shrink)
+        inset(p, b.style(move |_, s| flat_toggle_on(p, s, r)), r, Length::Shrink, Length::Shrink)
     } else {
-        raised(b.style(move |_, s| ghost(s, r)), r, 0.55)
+        raised(p, b.style(move |_, s| ghost(p, s, r)), r, 0.55)
     }
 }
 
-fn flat_toggle_on(status: button::Status, r: f32) -> button::Style {
+fn flat_toggle_on(p: &'static Palette, status: button::Status, r: f32) -> button::Style {
     button::Style {
-        background: matches!(status, button::Status::Hovered).then(|| Background::Color(with_alpha(shade_light(), 0.20))),
-        text_color: accent(),
+        background: matches!(status, button::Status::Hovered).then(|| Background::Color(with_alpha(shade_light(p), 0.20))),
+        text_color: accent(p),
         border: rounded(r),
         ..Default::default()
     }
 }
 
-/// Settings radio: raised dot when off, pressed-in with an accent dot when on.
-pub fn radio<'a>(on: bool, msg: Option<Msg>) -> E<'a> {
-    let size = 26.0;
-    let r = size / 2.0;
-    if on {
-        inset(
-            container(
-                container(iced::widget::Space::new(Length::Fixed(10.0), Length::Fixed(10.0))).style(|_| container::Style {
-                    background: Some(Background::Color(accent())),
-                    border: rounded(5.0),
-                    ..Default::default()
-                }),
-            )
-            .center_x(Length::Fixed(size))
-            .center_y(Length::Fixed(size)),
-            r,
-            Length::Fixed(size),
-            Length::Fixed(size),
-        )
-    } else {
-        raised(
-            button(iced::widget::Space::new(Length::Fixed(size), Length::Fixed(size)))
-                .on_press_maybe(msg)
-                .padding(0)
-                .style(move |_, s| ghost(s, r)),
-            r,
-            0.45,
-        )
-    }
-}
-
 /// On/off switch: pressed-in track, accent knob when on.
-pub fn switch<'a>(on: bool, msg: Msg) -> E<'a> {
+pub fn switch<'a>(p: &'static Palette, on: bool, msg: Msg) -> E<'a> {
     let knob: E<'a> = if on {
         container(iced::widget::Space::new(Length::Fixed(20.0), Length::Fixed(20.0)))
-            .style(|_| container::Style { background: Some(Background::Color(accent())), border: rounded(10.0), ..Default::default() })
+            .style(move |_| container::Style { background: Some(Background::Color(accent(p))), border: rounded(10.0), ..Default::default() })
             .into()
     } else {
-        raised(iced::widget::Space::new(Length::Fixed(20.0), Length::Fixed(20.0)), 10.0, 0.4)
+        raised(p, iced::widget::Space::new(Length::Fixed(20.0), Length::Fixed(20.0)), 10.0, 0.4)
     };
     let side = if on { iced::alignment::Horizontal::Right } else { iced::alignment::Horizontal::Left };
-    let track = inset(
+    let track = inset(p,
         container(knob).width(Length::Fixed(56.0)).height(Length::Fixed(30.0)).padding(5).align_x(side).align_y(iced::alignment::Vertical::Center),
         15.0,
         Length::Shrink,
         Length::Shrink,
     );
-    button(track).on_press(msg).padding(0).style(|_, _| button::Style::default()).into()
+    button(track).on_press(msg).padding(0).style(move |_, _| button::Style::default()).into()
 }
 
 // ----------------------------------------------------- slider / input / scroll ---
 
-pub fn slider_style(status: slider::Status) -> slider::Style {
+pub fn slider_style(p: &'static Palette, status: slider::Status) -> slider::Style {
     let radius = match status {
         slider::Status::Active => 8.0,
         slider::Status::Hovered => 9.0,
@@ -389,36 +346,36 @@ pub fn slider_style(status: slider::Status) -> slider::Style {
     };
     slider::Style {
         rail: slider::Rail {
-            backgrounds: (Background::Color(accent()), Background::Color(groove())),
+            backgrounds: (Background::Color(accent(p)), Background::Color(groove(p))),
             width: 6.0,
             border: rounded(3.0),
         },
         handle: slider::Handle {
             shape: slider::HandleShape::Circle { radius },
-            background: Background::Color(accent()),
+            background: Background::Color(accent(p)),
             border_width: 4.0,
-            border_color: mix(surface(), shade_light(), 0.9),
+            border_color: mix(surface(p), shade_light(p), 0.9),
         },
     }
 }
 
-pub fn input_style(status: text_input::Status) -> text_input::Style {
+pub fn input_style(p: &'static Palette, status: text_input::Status) -> text_input::Style {
     let focused = matches!(status, text_input::Status::Focused);
     text_input::Style {
-        background: concave(),
+        background: Background::Color(p.surface),
         border: Border {
             radius: 16.0.into(),
             width: if focused { 1.5 } else { 1.0 },
-            color: if focused { accent() } else { with_alpha(shade_dark(), 0.30) },
+            color: if focused { accent(p) } else { with_alpha(shade_dark(p), 0.30) },
         },
-        icon: col(6),
-        placeholder: with_alpha(col(6), 0.75),
-        value: col(5),
-        selection: with_alpha(accent(), 0.35),
+        icon: p.text_muted,
+        placeholder: with_alpha(p.text_muted, 0.75),
+        value: p.text,
+        selection: with_alpha(accent(p), 0.35),
     }
 }
 
-pub fn scroll_style(_theme: &iced::Theme, status: scrollable::Status) -> scrollable::Style {
+pub fn scroll_style(p: &'static Palette, _theme: &iced::Theme, status: scrollable::Status) -> scrollable::Style {
     let strength = match status {
         scrollable::Status::Active => 0.16,
         scrollable::Status::Hovered { .. } => 0.30,
@@ -427,7 +384,7 @@ pub fn scroll_style(_theme: &iced::Theme, status: scrollable::Status) -> scrolla
     let rail = scrollable::Rail {
         background: None,
         border: Border::default(),
-        scroller: scrollable::Scroller { color: mix(surface(), col(5), strength), border: rounded(4.0) },
+        scroller: scrollable::Scroller { color: mix(surface(p), p.text, strength), border: rounded(4.0) },
     };
     scrollable::Style {
         container: container::Style::default(),

@@ -6,16 +6,19 @@
 //   - the error auto-skip is bounded by a streak counter (no infinite loops)
 //   - the playing track is never interrupted by playlist edits
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use iced::futures::{channel::mpsc::UnboundedReceiver, lock::Mutex as AsyncMutex, stream, StreamExt};
 use iced::Task;
 use iced::window;
 
-use crate::library::{self, Db, OpenRequest};
+use crate::desktop;
+use crate::library::{self, Db, LibraryIndex, OpenRequest};
 use crate::models::*;
 use crate::player::{self, Player};
 use crate::video::{self, FrameSlot, VStats, Video};
@@ -52,6 +55,8 @@ pub enum View {
 pub enum Msg {
     Tick,
     VideoTick,
+    Desktop(desktop::Event),
+    WindowClose(window::Id),
     NoOp,
     RawEvent(RawEvent),
     // playback
@@ -69,6 +74,7 @@ pub enum Msg {
     // navigation
     Go(View),
     Search(String),
+    LibraryPage(usize),
     ToggleQueue,
     ToggleFull,
     // playlists
@@ -108,6 +114,8 @@ pub enum Patch {
     Shuffle(bool),
     Repeat(Repeat),
     Theme(String),
+    #[cfg(windows)]
+    CloseToTray(bool),
     Dsp(String),
     Viz(String),
 }
@@ -142,20 +150,32 @@ pub struct VideoUi {
     pub panel: usize, // 0 none, 1 eq, 2 subs, 3 speed, 4 audio, 5 markers
 }
 
+type Cover = iced::widget::image::Handle;
+
 pub struct App {
     pub db: Db,
     pub player: Player,
     pub player_rx: Receiver<player::Event>,
-    pub open_rx: Receiver<OpenRequest>,
+    desktop_events: Arc<AsyncMutex<UnboundedReceiver<desktop::Event>>>,
+    #[cfg(windows)]
+    tray_icon: Option<tray_icon::TrayIcon>,
+    pub hidden: bool,
+    external_selection: VecDeque<OpenRequest>,
+    open_after: Option<Instant>,
+    next_video: VecDeque<OpenRequest>,
+    after_videos: Vec<OpenRequest>,
     pub scan_result_rx: Option<Receiver<Result<library::ScanResult, String>>>,
     pub scan_progress_rx: Option<Receiver<(usize, usize)>>,
+    queued_scan: Vec<String>,
     pub version: &'static str,
 
     pub tracks: Vec<Track>,
     pub videos: Vec<VideoItem>,
     pub playlists: Vec<Playlist>,
     pub folders: Vec<String>,
-    pub arts: HashMap<String, iced::widget::image::Handle>,
+    covers: RefCell<VecDeque<(String, Option<Cover>)>>,
+    pub library_index: LibraryIndex,
+    pub library_page: usize,
     pub settings: Settings,
 
     pub view: View,
@@ -192,7 +212,7 @@ pub struct App {
 
 impl App {
     pub fn init(
-        open_rx: Receiver<OpenRequest>,
+        desktop_events: UnboundedReceiver<desktop::Event>,
     ) -> (App, Task<Msg>) {
         let db = Db::open().expect("could not open the Ronova library database");
         let tracks = db.all_tracks();
@@ -200,37 +220,35 @@ impl App {
         let playlists = db.all_playlists();
         let folders = db.kv_get::<Vec<String>>("folders").unwrap_or_default();
         let settings: Settings = db.kv_get("settings").unwrap_or_default();
-        let art_bytes = db.all_art();
+        let library_index = LibraryIndex::new(&tracks);
 
         let (player, player_rx) = Player::new();
         player.set_volume(settings.volume);
         player.set_eq(settings.eq, settings.preamp);
 
-        // shared theme colors for style closures (they cannot capture app state)
-        let theme_colors: Vec<iced::Color> =
-            theme_by_id(&settings.theme_id).colors.iter().map(|h| hex_to_color(h).unwrap_or_default()).collect();
-        crate::view::set_theme_colors(theme_colors);
-
-        let mut arts = HashMap::new();
-        for (k, bytes) in art_bytes {
-            if let Some(h) = decode_image(&bytes) {
-                arts.insert(k, h);
-            }
-        }
-
         let app = App {
             db,
             player,
             player_rx,
-            open_rx,
+            desktop_events: Arc::new(AsyncMutex::new(desktop_events)),
+            #[cfg(windows)]
+            tray_icon: None,
+            hidden: false,
+            external_selection: VecDeque::new(),
+            open_after: None,
+            next_video: VecDeque::new(),
+            after_videos: Vec::new(),
             scan_result_rx: None,
             scan_progress_rx: None,
+            queued_scan: Vec::new(),
             version: env!("CARGO_PKG_VERSION"),
             tracks,
             videos,
             playlists,
             folders,
-            arts,
+            covers: RefCell::new(VecDeque::new()),
+            library_index,
+            library_page: 0,
             settings,
             view: View::Albums,
             query: String::new(),
@@ -263,19 +281,56 @@ impl App {
         (app, Task::none())
     }
 
+    #[cfg(windows)]
+    pub fn with_tray(mut self, tray: Result<tray_icon::TrayIcon, Box<dyn std::error::Error>>) -> Self {
+        match tray {
+            Ok(icon) => self.tray_icon = Some(icon),
+            Err(err) => self.toast(format!("The Windows tray is unavailable: {err}")),
+        }
+        self
+    }
+
+    #[cfg(windows)]
+    pub fn tray_available(&self) -> bool {
+        self.tray_icon.is_some()
+    }
+
+    fn restore_window(&mut self) -> Task<Msg> {
+        let was_hidden = self.hidden;
+        self.hidden = false;
+        window::get_latest().then(move |id| {
+            let Some(id) = id else { return Task::none() };
+            let show = if was_hidden { window::change_mode(id, window::Mode::Windowed) } else { Task::none() };
+            show.chain(window::minimize(id, false)).chain(window::gain_focus(id))
+        })
+    }
+
+    fn exit(&mut self) -> Task<Msg> {
+        self.close_video(true);
+        iced::exit()
+    }
+
+    fn viz_visible(&self) -> bool {
+        self.full && self.video.is_none() && !self.hidden
+    }
+
     // ------------------------------------------------------------ theme ---
 
+    pub fn palette(&self) -> &'static Palette {
+        &theme_by_id(&self.settings.theme_id).palette
+    }
+
     pub fn iced_theme(&self) -> iced::Theme {
-        let t = theme_by_id(&self.settings.theme_id);
-        let c: Vec<iced::Color> = t.colors.iter().map(|h| hex_to_color(h).unwrap_or_default()).collect();
+        let theme = theme_by_id(&self.settings.theme_id);
+        let p = &theme.palette;
         iced::Theme::custom(
-            t.name.to_string(),
+            theme.name.to_string(),
             iced::theme::Palette {
-                background: c[0],  // base
-                text: c[5],        // text
-                primary: c[8],     // mauve
-                success: c[11],    // green
-                danger: c[12],     // crimson
+                background: p.base,
+                text: p.text,
+                primary: p.primary,
+                success: p.success,
+                danger: p.danger,
             },
         )
     }
@@ -287,12 +342,28 @@ impl App {
     }
 
     pub fn track_by_id(&self, id: &str) -> Option<&Track> {
-        self.tracks.iter().find(|t| t.id == id)
+        self.library_index.track_ids.get(id).map(|&index| &self.tracks[index])
+    }
+
+    pub fn cover(&self, key: Option<&str>) -> Option<Cover> {
+        const COVER_LIMIT: usize = 96;
+        let key = key?;
+        let mut covers = self.covers.borrow_mut();
+        let cached = covers.iter().position(|(id, _)| id == key)
+            .and_then(|index| covers.remove(index));
+        let entry = cached.unwrap_or_else(|| {
+            (key.to_owned(), self.db.art(key).and_then(|bytes| decode_image(&bytes)))
+        });
+        let cover = entry.1.clone();
+        if covers.len() >= COVER_LIMIT {
+            covers.pop_front();
+        }
+        covers.push_back(entry);
+        cover
     }
 
     pub fn live_ids<'a, I: IntoIterator<Item = &'a String>>(&self, ids: I) -> Vec<String> {
-        let map: HashSet<&String> = self.tracks.iter().map(|t| &t.id).collect();
-        ids.into_iter().filter(|id| map.contains(*id)).cloned().collect()
+        ids.into_iter().filter(|id| self.library_index.track_ids.contains_key(*id)).cloned().collect()
     }
 
     fn load_lyrics(&mut self, t: &Track) {
@@ -493,6 +564,14 @@ impl App {
         if paths.is_empty() {
             return;
         }
+        if self.scan.is_some() {
+            for path in paths {
+                if !self.queued_scan.contains(&path) {
+                    self.queued_scan.push(path);
+                }
+            }
+            return;
+        }
         let (prog_tx, prog_rx) = std::sync::mpsc::channel();
         let (res_tx, res_rx) = std::sync::mpsc::channel();
         self.scan = Some(ScanUi { label: label.into(), done: 0, total: 0 });
@@ -531,15 +610,9 @@ impl App {
         new_tracks.sort_by(|a, b| b.date_added.cmp(&a.date_added));
         self.tracks.append(&mut new_tracks);
 
-        // decode new album art handles
+        self.library_index = LibraryIndex::new(&self.tracks);
         let _ = self.db.put_art(&r.arts);
-        for (k, bytes) in &r.arts {
-            if !self.arts.contains_key(k) {
-                if let Some(h) = decode_image(bytes) {
-                    self.arts.insert(k.clone(), h);
-                }
-            }
-        }
+        self.covers.get_mut().retain(|(key, _)| !r.arts.contains_key(key));
 
         // videos: preserve what we already knew (position, chapters, dates), fill probe data later
         let old_v: HashMap<String, VideoItem> = self.videos.iter().map(|v| (v.id.clone(), v.clone())).collect();
@@ -572,7 +645,7 @@ impl App {
 
         let mut folders = self.folders.clone();
         for root in roots {
-            if !folders.contains(&root) {
+            if std::path::Path::new(&root).is_dir() && !folders.contains(&root) {
                 folders.push(root);
             }
         }
@@ -599,6 +672,7 @@ impl App {
         let _ = self.db.del_tracks(&gone_t);
         let _ = self.db.del_videos(&gone_v);
         self.tracks.retain(|t| !is_under(&t.path, &root));
+        self.library_index = LibraryIndex::new(&self.tracks);
         self.videos.retain(|v| !is_under(&v.path, &root));
         self.folders.retain(|f| f != &root);
         let _ = self.db.kv_set("folders", &self.folders);
@@ -608,12 +682,23 @@ impl App {
     pub fn clear_library(&mut self) {
         self.player.stop();
         self.close_video(false);
+        self.external_selection.clear();
+        self.open_after = None;
+        self.next_video.clear();
+        self.after_videos.clear();
+        self.queued_scan.clear();
+        self.pending_play_after_scan = None;
+        self.scan = None;
+        self.scan_progress_rx = None;
+        self.scan_result_rx = None;
         let _ = self.db.wipe();
         let _ = self.db.kv_set("folders", &Vec::<String>::new());
         self.tracks.clear();
         self.videos.clear();
         self.playlists.clear();
-        self.arts.clear();
+        self.covers.get_mut().clear();
+        self.library_index = LibraryIndex::new(&self.tracks);
+        self.library_page = 0;
         self.folders.clear();
         self.queue.clear();
         self.qi = -1;
@@ -625,6 +710,7 @@ impl App {
     // ------------------------------------------------------------ videos ---
 
     pub fn open_video(&mut self, v: VideoItem) {
+        self.close_video(true);
         self.player.stop();
         self.playing = false;
         self.full = false;
@@ -636,6 +722,7 @@ impl App {
                 let pos = v.position.unwrap_or(0.0);
                 let _ = ctl.cmd.send(video::VCmd::Open(v.path.clone(), volume as f64, pos));
                 self.video_ui = VideoUi { rate: 1.0, ..Default::default() };
+                self.last_video_save = Instant::now();
                 self.video = Some(v);
                 self.video_ctl = Some(ctl);
             }
@@ -644,26 +731,15 @@ impl App {
     }
 
     pub fn close_video(&mut self, save: bool) {
-        if let (Some(ctl), Some(v)) = (self.video_ctl.take(), self.video.take()) {
-            let st = self.video_stats.lock().unwrap().clone();
-            let mut v = v;
-            if save && st.loaded && st.duration > 0.0 {
-                v.duration = st.duration;
-                v.width = st.width;
-                v.height = st.height;
-                v.position = if st.ended { None } else { Some(st.time) };
-                if let Some(item) = self.videos.iter_mut().find(|x| x.id == v.id) {
-                    item.duration = v.duration;
-                    item.width = v.width;
-                    item.height = v.height;
-                    item.position = v.position;
-                }
-                let _ = self.db.put_videos(&self.videos);
-            }
-            drop(ctl); // sends Quit and joins the worker
+        if save {
+            self.save_video_position();
         }
-        *self.video_stats.lock().unwrap() = VStats::default();
-        *self.video_frame.0.lock().unwrap() = None;
+        self.video_ctl = None;
+        if self.video.take().is_some() {
+            // Drop the last frame. The previous worker still owns its own slots until it exits.
+            self.video_stats = Arc::new(Mutex::new(VStats::default()));
+            self.video_frame = FrameSlot(Arc::new(Mutex::new(None)));
+        }
     }
 
     pub fn save_video_position(&mut self) {
@@ -679,45 +755,61 @@ impl App {
         v.width = width;
         v.height = height;
         v.position = if ended { None } else { Some(time) };
-        let v2 = v.clone();
-        if let Some(item) = self.videos.iter_mut().find(|x| x.id == v2.id) {
-            item.duration = duration;
-            item.width = width;
-            item.height = height;
-            item.position = if ended { None } else { Some(time) };
+        let saved = v.clone();
+        let _ = self.db.put_videos(std::slice::from_ref(&saved));
+        if let Some(item) = self.videos.iter_mut().find(|item| item.id == saved.id) {
+            *item = saved;
+        } else {
+            self.videos.push(saved);
         }
-        let _ = self.db.put_videos(&self.videos);
     }
 
     // ------------------------------------------------- files from outside ---
 
-    pub fn open_external(&mut self, items: Vec<OpenRequest>) {
-        if let Some(vid) = items.iter().find(|i| i.kind == "video") {
-            let known = self.videos.iter().find(|v| v.path == vid.path).cloned();
-            let item = known.unwrap_or_else(|| VideoItem {
-                id: vid.path.clone(),
-                path: vid.path.clone(),
-                title: vid.title.clone(),
-                ext: vid.ext.clone(),
-                size: 0,
-                mtime: 0,
-                duration: 0.0,
-                width: 0,
-                height: 0,
-                subs: vec![],
-                date_added: now_ms(),
-                position: None,
-                chapters: None,
-            });
-            self.open_video(item);
+    fn open_external_video(&mut self, vid: OpenRequest) {
+        let known = self.videos.iter().find(|v| v.path == vid.path).cloned();
+        let item = known.unwrap_or_else(|| VideoItem {
+            id: vid.path.clone(),
+            size: std::fs::metadata(&vid.path).map(|file| i64::try_from(file.len()).unwrap_or(i64::MAX)).unwrap_or(0),
+            path: vid.path,
+            title: vid.title,
+            ext: vid.ext,
+            mtime: 0,
+            duration: 0.0,
+            width: 0,
+            height: 0,
+            subs: vec![],
+            date_added: now_ms(),
+            position: None,
+            chapters: None,
+        });
+        self.open_video(item);
+    }
+
+    fn open_external(&mut self, items: Vec<OpenRequest>) {
+        self.next_video.clear();
+        self.after_videos.clear();
+        self.pending_play_after_scan = None;
+        let mut videos = items.iter().filter(|i| i.kind == "video").cloned();
+        if let Some(first) = videos.next() {
+            self.next_video.extend(videos);
+            self.after_videos = items.into_iter().filter(|i| i.kind == "audio").collect();
+            // A mixed selection shows the video player first, then plays the selected songs.
+            self.open_external_video(first);
             return;
         }
+        self.open_external_audio(items);
+    }
+
+    fn open_external_audio(&mut self, items: Vec<OpenRequest>) {
         let audio: Vec<String> = items.iter().filter(|i| i.kind == "audio").map(|i| i.path.clone()).collect();
         if audio.is_empty() {
             return;
         }
-        let have: HashSet<&String> = self.tracks.iter().map(|t| &t.id).collect();
-        let missing: Vec<String> = audio.iter().filter(|p| !have.contains(*p)).cloned().collect();
+        let missing: Vec<String> = audio.iter()
+            .filter(|path| !self.library_index.track_ids.contains_key(*path))
+            .cloned()
+            .collect();
         if !missing.is_empty() {
             self.pending_play_after_scan = Some(audio.clone());
             self.start_scan(missing, "Reading tags");
@@ -733,10 +825,51 @@ impl App {
 pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
     match msg {
         Msg::NoOp => Task::none(),
+        Msg::Desktop(desktop::Event::Open(files)) => {
+            if !files.is_empty() {
+                app.external_selection.extend(files);
+                // Explorer may launch one process per selected file.
+                app.open_after = Some(Instant::now() + Duration::from_millis(150));
+            }
+            app.restore_window()
+        }
+        #[cfg(windows)]
+        Msg::Desktop(desktop::Event::Restore) => app.restore_window(),
+        #[cfg(windows)]
+        Msg::Desktop(desktop::Event::TogglePlayback) => {
+            if let Some(video) = &app.video_ctl {
+                if !app.hidden {
+                    let _ = video.cmd.send(video::VCmd::Toggle);
+                }
+            } else {
+                app.toggle();
+            }
+            Task::none()
+        }
+        #[cfg(windows)]
+        Msg::Desktop(desktop::Event::Quit) => app.exit(),
+        Msg::WindowClose(id) => {
+            #[cfg(windows)]
+            if app.settings.close_to_tray && app.tray_available() {
+                app.hidden = true;
+                app.player.set_analyser(false);
+                app.video_fullscreen = false;
+                if let Some(video) = &app.video_ctl {
+                    let _ = video.cmd.send(video::VCmd::Pause);
+                }
+                app.save_video_position();
+                return window::change_mode(id, window::Mode::Hidden);
+            }
+            let _ = id;
+            app.exit()
+        }
         Msg::RawEvent(RawEvent::Key(key)) => raw_key(app, key),
         Msg::RawEvent(RawEvent::Dropped(path)) => {
-            if let Some(req) = library::describe_path(&path) {
-                app.open_external(vec![req]);
+            if path.is_dir() {
+                app.start_scan(vec![path.to_string_lossy().into_owned()], "Scanning folders");
+            } else if let Some(req) = library::describe_path(&path) {
+                app.external_selection.push_back(req);
+                app.open_after = Some(Instant::now() + Duration::from_millis(150));
             }
             Task::none()
         }
@@ -746,6 +879,27 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             app.video_ui.t = st.time;
             app.video_ui.d = st.duration;
             app.video_ui.paused = st.paused;
+            if let Some(err) = st.err {
+                app.close_video(false);
+                app.next_video.clear();
+                app.after_videos.clear();
+                app.toast(err);
+                app.video_fullscreen = false;
+                return exit_fullscreen();
+            }
+            if st.ended {
+                if let Some(next) = app.next_video.pop_front() {
+                    app.open_external_video(next);
+                    return Task::none();
+                }
+                if !app.after_videos.is_empty() {
+                    let files = std::mem::take(&mut app.after_videos);
+                    app.close_video(true);
+                    app.open_external_audio(files);
+                    app.video_fullscreen = false;
+                    return exit_fullscreen();
+                }
+            }
             if app.last_video_save.elapsed() > Duration::from_secs(5) {
                 app.last_video_save = Instant::now();
                 app.save_video_position();
@@ -785,12 +939,9 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             match p {
                 Patch::Shuffle(b) => app.settings.shuffle = b,
                 Patch::Repeat(r) => app.settings.repeat = r,
-                Patch::Theme(id) => {
-                    app.settings.theme_id = id;
-                    let colors: Vec<iced::Color> =
-                        theme_by_id(&app.settings.theme_id).colors.iter().map(|h| hex_to_color(h).unwrap_or_default()).collect();
-                    crate::view::set_theme_colors(colors);
-                }
+                Patch::Theme(id) => app.settings.theme_id = theme_by_id(&id).id.into(),
+                #[cfg(windows)]
+                Patch::CloseToTray(enabled) => app.settings.close_to_tray = enabled,
                 Patch::Viz(id) => app.settings.viz_id = id,
                 Patch::Dsp(id) => {
                     let def = BUILTIN_DSP.iter().find(|d| d.id == id);
@@ -830,11 +981,20 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
         }
         Msg::Go(v) => {
             app.view = v;
+            app.library_page = 0;
             Task::none()
         }
         Msg::Search(q) => {
             app.query = q;
+            app.library_page = 0;
             Task::none()
+        }
+        Msg::LibraryPage(page) => {
+            app.library_page = page;
+            iced::widget::scrollable::snap_to(
+                iced::widget::scrollable::Id::new("library-page"),
+                iced::widget::scrollable::RelativeOffset::START,
+            )
         }
         Msg::ToggleQueue => {
             app.queue_open = !app.queue_open;
@@ -842,6 +1002,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
         }
         Msg::ToggleFull => {
             app.full = !app.full;
+            app.player.set_analyser(app.viz_visible() && app.playing);
             Task::none()
         }
         Msg::PlaylistModal(track) => {
@@ -921,11 +1082,15 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             Task::none()
         }
         Msg::OpenVideo(v) => {
+            app.next_video.clear();
+            app.after_videos.clear();
             app.open_video(v);
             Task::none()
         }
         Msg::VideoClose => {
             app.close_video(true);
+            app.next_video.clear();
+            app.after_videos.clear();
             app.video_fullscreen = false;
             exit_fullscreen()
         }
@@ -980,7 +1145,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             if let Some(v) = app.video.as_mut() {
                 if !v.subs.contains(&path) {
                     v.subs.push(path);
-                    let _ = app.db.put_videos(&app.videos);
+                    app.save_video_position();
                 }
             }
             Task::none()
@@ -992,7 +1157,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
                 let ch = v.chapters.get_or_insert_with(Vec::new);
                 ch.push(Chapter { t, label: format!("Marker {n}") });
                 ch.sort_by(|a, b| a.t.total_cmp(&b.t));
-                let _ = app.db.put_videos(&app.videos);
+                app.save_video_position();
             }
             Task::none()
         }
@@ -1090,19 +1255,21 @@ fn tick(app: &mut App) -> Task<Msg> {
                     app.scan = None;
                     app.scan_progress_rx = None;
                     app.scan_result_rx = None;
+                    app.pending_play_after_scan = None;
                     app.toast(format!("Scan failed: {e}"));
                 }
             }
         }
     }
 
-    // files opened from the OS
-    let mut items = vec![];
-    while let Ok(i) = app.open_rx.try_recv() {
-        items.push(i);
-    }
-    if !items.is_empty() {
+    if app.scan.is_none() && app.open_after.is_some_and(|deadline| Instant::now() >= deadline) {
+        app.open_after = None;
+        let items = app.external_selection.drain(..).collect();
         app.open_external(items);
+    }
+    if app.scan.is_none() && !app.queued_scan.is_empty() {
+        let paths = std::mem::take(&mut app.queued_scan);
+        app.start_scan(paths, "Scanning library");
     }
 
     // toast expiry
@@ -1112,8 +1279,8 @@ fn tick(app: &mut App) -> Task<Msg> {
         }
     }
 
-    // visualizer data
-    {
+    app.player.set_analyser(app.viz_visible() && app.playing);
+    if app.viz_visible() {
         let mut viz = app.viz.lock().unwrap();
         if app.playing {
             let (freq, wave) = app.player.spectrum();
@@ -1131,16 +1298,29 @@ fn tick(app: &mut App) -> Task<Msg> {
 // ------------------------------------------------------- subscription ---
 
 pub fn subscription(app: &App) -> iced::Subscription<Msg> {
-    let mut subs = vec![iced::time::every(Duration::from_millis(100)).map(|_| Msg::Tick)];
-    if app.video.is_some() {
-        subs.push(iced::time::every(Duration::from_millis(40)).map(|_| Msg::VideoTick));
+    let events = stream::unfold(Arc::clone(&app.desktop_events), |receiver| async move {
+        let event = receiver.lock().await.next().await?;
+        Some((Msg::Desktop(event), receiver))
+    });
+    let mut subs = vec![
+        iced::Subscription::run_with_id("desktop-events", events),
+        window::close_requests().map(Msg::WindowClose),
+    ];
+    if app.playing || app.player.has_track() || app.scan.is_some() || app.open_after.is_some()
+        || app.toast.is_some() || app.pending_auto_next.is_some() || !app.queued_scan.is_empty()
+    {
+        let interval = if app.hidden && app.open_after.is_none() { 250 } else { 100 };
+        subs.push(iced::time::every(Duration::from_millis(interval)).map(|_| Msg::Tick));
     }
-    // event::listen() yields only "ignored" events, so keys captured by a focused
-    // text input never reach us. The map below captures nothing (pure conversion).
-    subs.push(iced::event::listen().map(|event| match event {
-        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. }) => Msg::RawEvent(RawEvent::Key(key)),
-        iced::Event::Window(window::Event::FileDropped(path)) => Msg::RawEvent(RawEvent::Dropped(path)),
-        _ => Msg::NoOp,
+    if app.video.is_some() && !app.hidden {
+        let interval = if app.video_ui.paused { 100 } else { 40 };
+        subs.push(iced::time::every(Duration::from_millis(interval)).map(|_| Msg::VideoTick));
+    }
+    subs.push(iced::event::listen_with(|event, status, _window| match event {
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. })
+            if status == iced::event::Status::Ignored => Some(Msg::RawEvent(RawEvent::Key(key))),
+        iced::Event::Window(window::Event::FileDropped(path)) => Some(Msg::RawEvent(RawEvent::Dropped(path))),
+        _ => None,
     }));
     iced::Subscription::batch(subs)
 }

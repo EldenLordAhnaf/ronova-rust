@@ -6,6 +6,9 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: windows-latest
@@ -29,13 +32,16 @@ jobs:
           "version=$v" >> $env:GITHUB_OUTPUT
           Write-Host "Version: $v"
 
+      - name: Test
+        run: cargo test --locked
+        shell: pwsh
+
       - name: Build (release)
-        run: cargo build --release
+        run: cargo build --release --locked
         shell: pwsh
 
       - name: Fetch libmpv-2.dll (for video playback)
         id: mpv
-        continue-on-error: true
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -47,6 +53,7 @@ jobs:
           Write-Host "Downloading $($asset.name)"
           Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "mpv-dev.7z" -Headers $headers
           7z x -y mpv-dev.7z -o"mpv-dev" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Could not extract the libmpv download" }
           $dll = Get-ChildItem -Recurse -Path "mpv-dev" -Filter "libmpv-2.dll" | Select-Object -First 1
           if (-not $dll) { throw "libmpv-2.dll not found in archive" }
           Copy-Item $dll.FullName "dist\libmpv-2.dll"
@@ -92,15 +99,14 @@ jobs:
           if (-not (Test-Path $out)) { throw "$out was not produced" }
           Write-Host ("Built {0} ({1:N1} MB)" -f $out, ((Get-Item $out).Length / 1MB))
 
-      # Soft check (does not fail the build): silent install, verify, silent uninstall.
       - name: Smoke-test installer
-        continue-on-error: true
         shell: pwsh
         run: |
           $setup = (Resolve-Path "Ronova-Setup-${{ steps.ver.outputs.version }}.exe").Path
           $dir = Join-Path $env:RUNNER_TEMP "ronova-install"
           Start-Process -FilePath $setup -ArgumentList "/S", "/D=$dir" -Wait
           if (-not (Test-Path "$dir\ronova.exe")) { throw "ronova.exe missing after install" }
+          if (-not (Test-Path "$dir\libmpv-2.dll")) { throw "libmpv-2.dll missing after install" }
           if (-not (Test-Path "$dir\uninstall.exe")) { throw "uninstall.exe missing after install" }
           Write-Host "Install OK"
           Start-Process -FilePath "$dir\uninstall.exe" -ArgumentList "/S", "_?=$dir" -Wait
@@ -114,8 +120,19 @@ jobs:
           path: Ronova-Setup-*.exe
           if-no-files-found: error
 
-      - name: Attach to release (tags only)
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
         with:
+          name: Ronova-Installer
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: Ronova ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
           files: Ronova-Setup-*.exe

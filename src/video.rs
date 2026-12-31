@@ -7,7 +7,8 @@
 // and reads stats + the latest frame from shared slots (drained on UI ticks).
 
 use std::ffi::{CStr, CString};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,7 +17,6 @@ use libloading::{Library, Symbol};
 // ------------------------------------------------ libmpv C API constants ---
 // Stable since libmpv 1.x/2.x (client.h / render.h).
 
-const MPV_FORMAT_STRING: i32 = 1;
 const MPV_FORMAT_FLAG: i32 = 3;
 const MPV_FORMAT_INT64: i32 = 4;
 const MPV_FORMAT_DOUBLE: i32 = 5;
@@ -24,12 +24,13 @@ const MPV_EVENT_NONE: i32 = 0;
 const MPV_EVENT_END_FILE: i32 = 7;
 const MPV_EVENT_FILE_LOADED: i32 = 8;
 const MPV_END_FILE_REASON_EOF: i32 = 0;
+const MPV_END_FILE_REASON_ERROR: i32 = 4;
 
 const MPV_RENDER_PARAM_API_TYPE: i32 = 1;
-const MPV_RENDER_PARAM_SW_SIZE: i32 = 12;
-const MPV_RENDER_PARAM_SW_FORMAT: i32 = 13;
-const MPV_RENDER_PARAM_SW_STRIDE: i32 = 14;
-const MPV_RENDER_PARAM_SW_POINTER: i32 = 15;
+const MPV_RENDER_PARAM_SW_SIZE: i32 = 17;
+const MPV_RENDER_PARAM_SW_FORMAT: i32 = 18;
+const MPV_RENDER_PARAM_SW_STRIDE: i32 = 19;
+const MPV_RENDER_PARAM_SW_POINTER: i32 = 20;
 const MPV_RENDER_API_TYPE_SW: &str = "sw";
 const SW_FORMAT: &str = "bgr0";
 
@@ -49,6 +50,15 @@ struct MpvEvent {
     data: *mut std::os::raw::c_void,
 }
 
+#[repr(C)]
+struct MpvEndFile {
+    reason: i32,
+    error: i32,
+}
+
+type MpvApiVersion = unsafe extern "C" fn() -> std::os::raw::c_ulong;
+type MpvSetString = unsafe extern "C" fn(MpvHandle, *const std::os::raw::c_char, *const std::os::raw::c_char) -> i32;
+type MpvErrorString = unsafe extern "C" fn(i32) -> *const std::os::raw::c_char;
 type MpvHandle = *mut std::os::raw::c_void;
 type MpvCreate = unsafe extern "C" fn() -> MpvHandle;
 type MpvInit = unsafe extern "C" fn(MpvHandle) -> i32;
@@ -61,6 +71,7 @@ type MpvFree = unsafe extern "C" fn(*mut std::os::raw::c_void);
 type MpvWaitEvent = unsafe extern "C" fn(MpvHandle, f64) -> *mut MpvEvent;
 type MpvRcCreate = unsafe extern "C" fn(*mut MpvHandle, MpvHandle, *mut MpvRenderParam) -> i32;
 type MpvRcRender = unsafe extern "C" fn(*mut std::os::raw::c_void, *mut MpvRenderParam) -> i32;
+type MpvRcSetUpdate = unsafe extern "C" fn(MpvHandle, Option<unsafe extern "C" fn(*mut std::os::raw::c_void)>, *mut std::os::raw::c_void);
 type MpvRcFree = unsafe extern "C" fn(*mut std::os::raw::c_void);
 
 // ------------------------------------------------------------ public API ---
@@ -78,7 +89,6 @@ pub struct VStats {
     pub time: f64,
     pub duration: f64,
     pub paused: bool,
-    pub speed: f64,
     pub tracks: Vec<VTrack>,
     pub loaded: bool,
     pub ended: bool,
@@ -100,7 +110,8 @@ impl std::fmt::Debug for FrameSlot {
 pub enum VCmd {
     Open(String, f64, f64), // path, volume 0..1, resume position
     Toggle,
-    Pause(bool),
+    #[cfg(windows)]
+    Pause,
     Seek(f64),
     SeekBy(f64),
     Speed(f64),
@@ -113,73 +124,56 @@ pub enum VCmd {
 
 pub struct Video {
     pub cmd: Sender<VCmd>,
-    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Video {
     fn drop(&mut self) {
         let _ = self.cmd.send(VCmd::Quit);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
     }
 }
 
 impl Video {
-    /// Spawn the mpv worker. Err(msg) when no usable libmpv was found.
     pub fn spawn(stats: Arc<Mutex<VStats>>, frame: FrameSlot) -> Result<Video, String> {
         let (tx, rx) = std::sync::mpsc::channel::<VCmd>();
-        let stats2 = Arc::clone(&stats);
-        let stats3 = Arc::clone(&stats);
-        let frame2 = FrameSlot(Arc::clone(&frame.0));
-        let handle = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("ronova-mpv".into())
             .spawn(move || {
-                if let Err(e) = worker(rx, stats2, frame2) {
-                    *stats3.lock().unwrap() = VStats { err: Some(e), ..Default::default() };
+                if let Err(err) = worker(rx, &stats, frame) {
+                    stats.lock().unwrap().err = Some(err);
                 }
             })
             .map_err(|e| e.to_string())?;
-        // The worker reports setup failures through the stats slot; check after a short wait.
-        std::thread::sleep(Duration::from_millis(200));
-        if let Some(err) = stats.lock().unwrap().err.clone() {
-            return Err(err);
-        }
-        Ok(Video { cmd: tx, thread: Some(handle) })
+        Ok(Video { cmd: tx })
     }
 }
 
-fn find_libmpv() -> Option<std::path::PathBuf> {
-    let names: &[&str] = if cfg!(windows) {
-        &["libmpv-2.dll", "libmpv.dll"]
+fn load_libmpv() -> Result<Library, String> {
+    let name = if cfg!(windows) {
+        "libmpv-2.dll"
     } else if cfg!(target_os = "macos") {
-        &["libmpv.2.dylib", "libmpv.dylib"]
+        "libmpv.2.dylib"
     } else {
-        &["libmpv.so.2", "libmpv.so"]
+        "libmpv.so.2"
     };
-    // 1) next to the executable, 2) working dir, 3) system search path
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for n in names {
-                let p = dir.join(n);
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
+    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    let local = exe.with_file_name(name);
+    if cfg!(windows) || local.is_file() {
+        return unsafe { Library::new(&local) }
+            .map_err(|err| format!("Could not load {}: {err}", local.display()));
     }
-    for n in names {
-        let p = std::path::Path::new(n);
-        if p.is_file() {
-            return Some(p.to_path_buf());
-        }
-    }
-    None
+    unsafe { Library::new(name) }.map_err(|err| format!("Could not load {name}: {err}"))
+}
+
+unsafe extern "C" fn video_update(context: *mut std::os::raw::c_void) {
+    // The flag is valid until the render context is freed. The callback can
+    // run on mpv's threads, where calling another mpv function can deadlock.
+    let needs_frame = unsafe { &*context.cast::<AtomicBool>() };
+    needs_frame.store(true, Ordering::Release);
 }
 
 // --------------------------------------------------------------- worker ---
 
-fn worker(rx: Receiver<VCmd>, stats: Arc<Mutex<VStats>>, frame: FrameSlot) -> Result<(), String> {
+fn worker(rx: Receiver<VCmd>, stats: &Mutex<VStats>, frame: FrameSlot) -> Result<(), String> {
     macro_rules! sym {
         ($libname:ident, $name:literal, $ty:ty) => {{
             let f: Symbol<$ty> = unsafe {
@@ -191,11 +185,14 @@ fn worker(rx: Receiver<VCmd>, stats: Arc<Mutex<VStats>>, frame: FrameSlot) -> Re
         }};
     }
 
-    let path = find_libmpv().ok_or_else(|| {
-        "libmpv was not found. Put libmpv-2.dll next to Ronova.exe — the installer and the portable zip both ship it.".to_string()
-    })?;
-    let lib = unsafe { Library::new(&path) }.map_err(|e| format!("Could not load {}: {e}", path.display()))?;
-
+    let lib = load_libmpv()?;
+    let api_version = sym!(lib, "mpv_client_api_version", MpvApiVersion);
+    if unsafe { api_version() } >> 16 != 2 {
+        return Err("Ronova requires libmpv client API version 2.".into());
+    }
+    let mpv_set_option_string = sym!(lib, "mpv_set_option_string", MpvSetString);
+    let mpv_set_property_string = sym!(lib, "mpv_set_property_string", MpvSetString);
+    let mpv_error_string = sym!(lib, "mpv_error_string", MpvErrorString);
     let mpv_create: MpvCreate = sym!(lib, "mpv_create", MpvCreate);
     let mpv_initialize: MpvInit = sym!(lib, "mpv_initialize", MpvInit);
     let mpv_terminate_destroy: MpvTerm = sym!(lib, "mpv_terminate_destroy", MpvTerm);
@@ -207,6 +204,7 @@ fn worker(rx: Receiver<VCmd>, stats: Arc<Mutex<VStats>>, frame: FrameSlot) -> Re
     let mpv_wait_event: MpvWaitEvent = sym!(lib, "mpv_wait_event", MpvWaitEvent);
     let mpv_render_context_create: MpvRcCreate = sym!(lib, "mpv_render_context_create", MpvRcCreate);
     let mpv_render_context_render: MpvRcRender = sym!(lib, "mpv_render_context_render", MpvRcRender);
+    let mpv_render_context_set_update_callback = sym!(lib, "mpv_render_context_set_update_callback", MpvRcSetUpdate);
     let mpv_render_context_free: MpvRcFree = sym!(lib, "mpv_render_context_free", MpvRcFree);
 
     unsafe {
@@ -218,7 +216,10 @@ fn worker(rx: Receiver<VCmd>, stats: Arc<Mutex<VStats>>, frame: FrameSlot) -> Re
         let set_str = |mpv: MpvHandle, k: &str, v: &str| {
             let k = CString::new(k).unwrap();
             let v = CString::new(v).unwrap();
-            mpv_set_property(mpv, k.as_ptr(), MPV_FORMAT_STRING, v.as_ptr() as *mut _);
+            mpv_set_property_string(mpv, k.as_ptr(), v.as_ptr())
+        };
+        let error_message = |code| {
+            CStr::from_ptr(mpv_error_string(code)).to_string_lossy().into_owned()
         };
         let set_flag = |mpv: MpvHandle, k: &str, v: bool| {
             let k = CString::new(k).unwrap();
@@ -267,24 +268,37 @@ fn worker(rx: Receiver<VCmd>, stats: Arc<Mutex<VStats>>, frame: FrameSlot) -> Re
             mpv_free(p as *mut _);
             Some(s)
         };
-        let run_command = |mpv: MpvHandle, args: Vec<&str>| {
-            let cargs: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap()).collect();
+        let run_command = |args: &[&str]| {
+            let cargs: Vec<CString> = args.iter()
+                .map(|a| CString::new(*a).map_err(|_| "Invalid NUL in video path or command.".to_owned()))
+                .collect::<Result<_, _>>()?;
             let mut ptrs: Vec<*const std::os::raw::c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
             ptrs.push(std::ptr::null());
-            mpv_command(mpv, ptrs.as_ptr())
+            let result = mpv_command(mpv, ptrs.as_ptr());
+            if result < 0 { Err(error_message(result)) } else { Ok(()) }
         };
 
-        set_str(mpv, "vo", "libmpv");
-        set_str(mpv, "idle", "yes");
-        set_str(mpv, "keep-open", "always");
-        set_str(mpv, "hwdec", "auto");
-        set_str(mpv, "volume", "100");
-        set_str(mpv, "mute", "no");
-        set_str(mpv, "sub-auto", "no");
-        set_str(mpv, "terminal", "no");
-        if mpv_initialize(mpv) != 0 {
+        for (name, value) in [
+            ("vo", "libmpv"),
+            ("idle", "yes"),
+            ("keep-open", "always"),
+            ("hwdec", "auto"),
+            ("sub-auto", "exact"),
+            ("terminal", "no"),
+            ("config", "no"),
+        ] {
+            let name = CString::new(name).unwrap();
+            let value = CString::new(value).unwrap();
+            let result = mpv_set_option_string(mpv, name.as_ptr(), value.as_ptr());
+            if result < 0 {
+                mpv_terminate_destroy(mpv);
+                return Err(format!("Could not configure libmpv: {}", error_message(result)));
+            }
+        }
+        let initialized = mpv_initialize(mpv);
+        if initialized < 0 {
             mpv_terminate_destroy(mpv);
-            return Err("mpv_initialize failed".into());
+            return Err(format!("Could not initialize libmpv: {}", error_message(initialized)));
         }
 
         // software render context
@@ -299,40 +313,45 @@ fn worker(rx: Receiver<VCmd>, stats: Arc<Mutex<VStats>>, frame: FrameSlot) -> Re
             return Err("mpv software rendering is unavailable in this libmpv build.".into());
         }
 
-        // render target buffer
-        let mut out_w: usize = 960;
-        let mut out_h: usize = 540;
-        let mut buf: Vec<u8> = vec![0; out_w * out_h * 4];
-
-        let mut has_file = false;
-        let mut last_stats = 0u64;
-        let start = std::time::Instant::now();
+        let needs_frame = AtomicBool::new(false);
+        mpv_render_context_set_update_callback(
+            rc,
+            Some(video_update),
+            (&needs_frame as *const AtomicBool).cast_mut().cast(),
+        );
+        let format = CString::new(SW_FORMAT).unwrap();
+        let mut buffer: Vec<u32> = Vec::new();
+        let mut pending_resume = 0.0;
+        let mut failure = None;
+        let mut last_stats = std::time::Instant::now();
 
         'main: loop {
-            // ---- commands ----
-            while let Ok(cmd) = rx.try_recv() {
+            // Process commands promptly while letting the thread wait between polls.
+            let paused = stats.lock().unwrap().paused;
+            let commands = match rx.recv_timeout(Duration::from_millis(if paused { 100 } else { 24 })) {
+                Ok(cmd) => Some(cmd).into_iter().chain(rx.try_iter()),
+                Err(RecvTimeoutError::Timeout) => None.into_iter().chain(rx.try_iter()),
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            for cmd in commands {
                 match cmd {
                     VCmd::Quit => break 'main,
                     VCmd::Open(path, volume, start_pos) => {
-                        has_file = true;
                         set_f64(mpv, "volume", (volume * 100.0).clamp(0.0, 130.0));
                         set_flag(mpv, "mute", volume <= 0.0);
-                        if start_pos > 5.0 {
-                            set_str(mpv, "start", &format!("{}", start_pos));
+                        pending_resume = start_pos;
+                        if let Err(err) = run_command(&["loadfile", &path, "replace"]) {
+                            failure = Some(format!("Could not open video: {err}"));
+                            break 'main;
                         }
-                        run_command(mpv, vec!["loadfile", &path, "replace"]);
-                        let mut st = stats.lock().unwrap();
-                        st.ended = false;
-                        st.loaded = false;
                     }
                     VCmd::Toggle => {
                         if let Some(p) = get_flag(mpv, "pause") {
                             set_flag(mpv, "pause", !p);
                         }
                     }
-                    VCmd::Pause(p) => {
-                        set_flag(mpv, "pause", p);
-                    }
+                    #[cfg(windows)]
+                    VCmd::Pause => set_flag(mpv, "pause", true),
                     VCmd::Seek(t) => {
                         set_f64(mpv, "time-pos", t.max(0.0));
                     }
@@ -350,7 +369,7 @@ fn worker(rx: Receiver<VCmd>, stats: Arc<Mutex<VStats>>, frame: FrameSlot) -> Re
                         ()
                     }
                     VCmd::AddSub(p) => {
-                        run_command(mpv, vec!["sub-add", &p, "select"]);
+                        let _ = run_command(&["sub-add", &p, "select"]);
                     }
                     VCmd::SelectAudio(id) => {
                         set_str(mpv, "aid", &id.to_string());
@@ -372,6 +391,10 @@ fn worker(rx: Receiver<VCmd>, stats: Arc<Mutex<VStats>>, frame: FrameSlot) -> Re
                     break;
                 }
                 if id == MPV_EVENT_FILE_LOADED {
+                    if pending_resume > 5.0 {
+                        set_f64(mpv, "time-pos", pending_resume);
+                        pending_resume = 0.0;
+                    }
                     let mut st = stats.lock().unwrap();
                     st.loaded = true;
                     st.duration = get_f64(mpv, "duration").unwrap_or(0.0);
@@ -379,17 +402,20 @@ fn worker(rx: Receiver<VCmd>, stats: Arc<Mutex<VStats>>, frame: FrameSlot) -> Re
                     st.height = get_i64(mpv, "height").unwrap_or(0);
                 }
                 if id == MPV_EVENT_END_FILE {
-                    let reason = if (*ev).data.is_null() { -1 } else { *((*ev).data as *const i32) };
-                    if reason == MPV_END_FILE_REASON_EOF {
-                        stats.lock().unwrap().ended = true;
+                    if let Some(end) = (*ev).data.cast::<MpvEndFile>().as_ref() {
+                        if end.reason == MPV_END_FILE_REASON_EOF {
+                            stats.lock().unwrap().ended = true;
+                        } else if end.reason == MPV_END_FILE_REASON_ERROR {
+                            failure = Some(format!("Could not play video: {}", error_message(end.error)));
+                            break 'main;
+                        }
                     }
                 }
             }
 
             // ---- stats (4x/sec is plenty; the UI reads the slot) ----
-            let now_ms = start.elapsed().as_millis() as u64;
-            if now_ms.saturating_sub(last_stats) > 250 {
-                last_stats = now_ms;
+            if last_stats.elapsed() >= Duration::from_millis(200) {
+                last_stats = std::time::Instant::now();
                 let mut st = stats.lock().unwrap();
                 if let Some(t) = get_f64(mpv, "time-pos") {
                     st.time = t;
@@ -398,57 +424,52 @@ fn worker(rx: Receiver<VCmd>, stats: Arc<Mutex<VStats>>, frame: FrameSlot) -> Re
                     st.duration = get_f64(mpv, "duration").unwrap_or(0.0);
                 }
                 st.paused = get_flag(mpv, "pause").unwrap_or(st.paused);
-                st.speed = get_f64(mpv, "speed").unwrap_or(st.speed);
+                st.ended = get_flag(mpv, "eof-reached").unwrap_or(st.ended);
                 if let Some(json) = get_str(mpv, "track-list") {
                     st.tracks = parse_tracks(&json);
                 }
             }
 
-            // ---- render a frame (~25 fps when playing) ----
-            let paused = stats.lock().unwrap().paused;
-            if has_file && !paused {
-                if let (Some(w), Some(h)) = (get_i64(mpv, "width"), get_i64(mpv, "height")) {
-                    if w > 0 && h > 0 {
-                        let tw = w.min(MAX_FRAME_W) as usize;
-                        let th = (((h * tw as i64) / w.max(1)).max(1)) as usize;
-                        if tw != out_w || th != out_h {
-                            out_w = tw;
-                            out_h = th;
-                            buf = vec![0; out_w * out_h * 4];
-                        }
-                        let mut stride = (out_w * 4) as i32;
+            if stats.lock().unwrap().loaded && needs_frame.swap(false, Ordering::AcqRel) {
+                if let (Some(width), Some(height)) = (get_i64(mpv, "width"), get_i64(mpv, "height")) {
+                    if width > 0 && height > 0 {
+                        // Bound both dimensions and keep the target pointer aligned to a pixel.
+                        let scale = (MAX_FRAME_W as f64 / width.max(height) as f64).min(1.0);
+                        let out_w = ((width as f64 * scale) as usize).max(1);
+                        let out_h = ((height as f64 * scale) as usize).max(1);
+                        buffer.resize(out_w * out_h, 0);
+                        let mut stride = out_w * std::mem::size_of::<u32>();
                         let mut size = [out_w as i32, out_h as i32];
-                        let fmt = CString::new(SW_FORMAT).unwrap();
-                        let mut rparams = [
-                            MpvRenderParam { ty: MPV_RENDER_PARAM_SW_SIZE, data: size.as_mut_ptr() as *mut _ },
-                            MpvRenderParam { ty: MPV_RENDER_PARAM_SW_FORMAT, data: fmt.as_ptr() as *mut _ },
-                            MpvRenderParam { ty: MPV_RENDER_PARAM_SW_STRIDE, data: &mut stride as *mut i32 as *mut _ },
-                            MpvRenderParam { ty: MPV_RENDER_PARAM_SW_POINTER, data: buf.as_mut_ptr() as *mut _ },
+                        let mut params = [
+                            MpvRenderParam { ty: MPV_RENDER_PARAM_SW_SIZE, data: size.as_mut_ptr().cast() },
+                            MpvRenderParam { ty: MPV_RENDER_PARAM_SW_FORMAT, data: format.as_ptr().cast_mut().cast() },
+                            MpvRenderParam { ty: MPV_RENDER_PARAM_SW_STRIDE, data: (&mut stride as *mut usize).cast() },
+                            MpvRenderParam { ty: MPV_RENDER_PARAM_SW_POINTER, data: buffer.as_mut_ptr().cast() },
                             MpvRenderParam { ty: 0, data: std::ptr::null_mut() },
                         ];
-                        let r = mpv_render_context_render(rc, rparams.as_mut_ptr());
-                        if r == 0 {
-                            // bgr0 -> rgba in place
-                            for px in buf.chunks_exact_mut(4) {
-                                px.swap(0, 2);
-                                px[3] = 255;
-                            }
-                            let handle =
-                                iced::widget::image::Handle::from_rgba(out_w as u32, out_h as u32, buf.clone());
-                            *frame.0.lock().unwrap() = Some(handle);
+                        let result = mpv_render_context_render(rc, params.as_mut_ptr());
+                        if result < 0 {
+                            failure = Some(format!("Could not render video: {}", error_message(result)));
+                            break;
                         }
+                        let rgba = buffer.iter().flat_map(|pixel| {
+                            let [b, g, r, _] = pixel.to_ne_bytes();
+                            [r, g, b, 255]
+                        }).collect::<Vec<_>>();
+                        let handle =
+                            iced::widget::image::Handle::from_rgba(out_w as u32, out_h as u32, rgba);
+                        *frame.0.lock().unwrap() = Some(handle);
                     }
                 }
             }
-
-            std::thread::sleep(Duration::from_millis(40));
         }
 
-        if !rc.is_null() {
-            mpv_render_context_free(rc);
-        }
+        mpv_render_context_set_update_callback(rc, None, std::ptr::null_mut());
+        mpv_render_context_free(rc);
         mpv_terminate_destroy(mpv);
-        stats.lock().unwrap().loaded = false;
+        if let Some(err) = failure {
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -474,4 +495,51 @@ fn parse_tracks(json: &str) -> Vec<VTrack> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "requires libmpv 2 and RONOVA_TEST_VIDEO pointing to a clip at least 5s long"]
+    fn load_render_seek_and_close() {
+        let path = std::env::var("RONOVA_TEST_VIDEO").expect("provide an absolute video path");
+        let stats = Arc::new(Mutex::new(VStats::default()));
+        let frame = FrameSlot(Arc::new(Mutex::new(None)));
+        let (commands, rx) = std::sync::mpsc::channel();
+        let worker_stats = stats.clone();
+        let worker_frame = frame.clone();
+        let thread = std::thread::spawn(move || {
+            let result = worker(rx, &worker_stats, worker_frame);
+            if let Err(err) = &result {
+                worker_stats.lock().unwrap().err = Some(err.clone());
+            }
+            result
+        });
+
+        let wait_for = |predicate: &dyn Fn(&VStats) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            loop {
+                let snapshot = stats.lock().unwrap().clone();
+                assert!(snapshot.err.is_none(), "{:?}", snapshot.err);
+                if predicate(&snapshot) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "Timed out: {snapshot:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        commands.send(VCmd::Open(path, 0.0, 0.0)).unwrap();
+        wait_for(&|st| st.loaded && st.duration >= 5.0 && frame.0.lock().unwrap().is_some());
+        commands.send(VCmd::Toggle).unwrap();
+        wait_for(&|st| st.paused);
+        frame.0.lock().unwrap().take();
+        commands.send(VCmd::Seek(2.5)).unwrap();
+        wait_for(&|st| (st.time - 2.5).abs() < 0.3 && frame.0.lock().unwrap().is_some());
+        commands.send(VCmd::Quit).unwrap();
+        thread.join().unwrap().unwrap();
+    }
 }

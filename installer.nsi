@@ -1,7 +1,7 @@
 ; Ronova installer (NSIS 3, Modern UI 2)
 ;
-; Build:  makensis /DVERSION=1.1.0 installer.nsi     (VERSION must be numeric x.y.z)
-; Expects dist\ronova.exe, dist\README.txt and (optionally) dist\libmpv-2.dll.
+; Build:  makensis /DVERSION=1.2.0 installer.nsi     (VERSION must be numeric x.y.z)
+; Expects dist\ronova.exe, dist\README.txt and dist\libmpv-2.dll.
 ;
 ; What it does: installs to Program Files, adds Start menu (+ optional desktop)
 ; shortcuts, registers "Open with Ronova" for audio/video files and lists Ronova
@@ -20,7 +20,7 @@ SetCompressor /SOLID lzma
 !define APP_KEY "Software\${APPNAME}"
 
 !ifndef VERSION
-  !define VERSION "1.1.0"
+  !define VERSION "1.2.0"
 !endif
 
 Name "${APPNAME}"
@@ -107,7 +107,7 @@ Section "Ronova (required)" SecMain
   SetOverwrite on
   File "dist\${EXE}"
   File "assets\icon.ico"
-  File /nonfatal "dist\libmpv-2.dll"
+  File "dist\libmpv-2.dll"
   File "dist\README.txt"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -141,14 +141,17 @@ SectionEnd
 Section "Open audio and video files with Ronova" SecAssoc
   ; ProgIds
   WriteRegStr HKLM "Software\Classes\Ronova.Audio" "" "Ronova Audio"
+  WriteRegStr HKLM "Software\Classes\Ronova.Audio\shell\open" "MultiSelectModel" "Player"
   WriteRegStr HKLM "Software\Classes\Ronova.Audio\DefaultIcon" "" "$INSTDIR\icon.ico"
   WriteRegStr HKLM "Software\Classes\Ronova.Audio\shell\open\command" "" '"$INSTDIR\${EXE}" "%1"'
   WriteRegStr HKLM "Software\Classes\Ronova.Video" "" "Ronova Video"
+  WriteRegStr HKLM "Software\Classes\Ronova.Video\shell\open" "MultiSelectModel" "Player"
   WriteRegStr HKLM "Software\Classes\Ronova.Video\DefaultIcon" "" "$INSTDIR\icon.ico"
   WriteRegStr HKLM "Software\Classes\Ronova.Video\shell\open\command" "" '"$INSTDIR\${EXE}" "%1"'
 
   ; Applications\ronova.exe: makes Ronova show up in "Open with"
   WriteRegStr HKLM "Software\Classes\Applications\${EXE}" "FriendlyAppName" "${APPNAME}"
+  WriteRegStr HKLM "Software\Classes\Applications\${EXE}\shell\open" "MultiSelectModel" "Player"
   WriteRegStr HKLM "Software\Classes\Applications\${EXE}\shell\open\command" "" '"$INSTDIR\${EXE}" "%1"'
 
   ; Default apps (Settings > Apps > Default apps)
