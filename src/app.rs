@@ -17,7 +17,7 @@ use iced::futures::{channel::mpsc::UnboundedReceiver, lock::Mutex as AsyncMutex,
 use iced::Task;
 use iced::window;
 
-use crate::desktop;
+use crate::{convert, desktop};
 use crate::library::{self, Db, LibraryIndex, OpenRequest};
 use crate::models::*;
 use crate::player::{self, Player};
@@ -37,8 +37,18 @@ fn rnd(n: usize) -> usize {
     (x as usize) % n
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Music,
+    Videos,
+    Convert,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum View {
+    MusicPlaying,
+    MusicEq,
+    MusicFavourites,
     Albums,
     Album(String),
     Artists,
@@ -47,8 +57,25 @@ pub enum View {
     Playlists,
     Playlist(String),
     Videos,
-    Plugins,
+    VideoPlaying,
+    VideoFolders,
+    VideoFolder(String),
+    VideoEq,
+    VideoFavourites,
+    Convert,
     Settings,
+}
+
+impl View {
+    fn tab(&self) -> Option<Tab> {
+        match self {
+            Self::Videos | Self::VideoPlaying | Self::VideoFolders | Self::VideoFolder(_)
+            | Self::VideoEq | Self::VideoFavourites => Some(Tab::Videos),
+            Self::Convert => Some(Tab::Convert),
+            Self::Settings => None,
+            _ => Some(Tab::Music),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -61,6 +88,7 @@ pub enum Msg {
     RawEvent(RawEvent),
     // playback
     PlayList(Vec<String>, usize, Option<String>),
+    PlayLibraryTrack(String),
     Toggle,
     Next(bool),
     Prev,
@@ -73,6 +101,24 @@ pub enum Msg {
     QueueRemove(usize),
     // navigation
     Go(View),
+    SwitchTab(Tab),
+    Favourite(Tab, String),
+    CompactMusic(bool),
+    VideoEqBand(usize, f32),
+    VideoPreamp(f32),
+    VideoEqPreset([f32; 10], f32),
+    #[cfg(windows)]
+    ConvertPickFiles,
+    ConvertAdd(Vec<std::path::PathBuf>),
+    ConvertInput(String),
+    ConvertAddInput,
+    #[cfg(windows)]
+    ConvertPickFolder,
+    ConvertOutput(String),
+    ConvertPreset(convert::Preset),
+    ConvertStart,
+    ConvertCancel,
+    ConvertClear,
     Search(String),
     LibraryPage(usize),
     ToggleQueue,
@@ -179,7 +225,14 @@ pub struct App {
     pub settings: Settings,
 
     pub view: View,
+    pub tab: Tab,
+    music_view: View,
+    video_view: View,
     pub query: String,
+    pub music_favourites: HashSet<String>,
+    pub video_favourites: HashSet<String>,
+    pub converter: convert::Converter,
+    quit_after_conversion: bool,
 
     pub queue: Vec<String>,
     pub qi: i32,
@@ -189,7 +242,6 @@ pub struct App {
     pub playing: bool,
     pub time: f64,
     pub dur: f64,
-    pub full: bool,
     pub queue_open: bool,
 
     pub video: Option<VideoItem>,
@@ -221,6 +273,8 @@ impl App {
         let folders = db.kv_get::<Vec<String>>("folders").unwrap_or_default();
         let settings: Settings = db.kv_get("settings").unwrap_or_default();
         let library_index = LibraryIndex::new(&tracks);
+        let music_favourites = db.kv_get("music_favourites").unwrap_or_default();
+        let video_favourites = db.kv_get("video_favourites").unwrap_or_default();
 
         let (player, player_rx) = Player::new();
         player.set_volume(settings.volume);
@@ -250,8 +304,15 @@ impl App {
             library_index,
             library_page: 0,
             settings,
-            view: View::Albums,
+            view: View::Songs,
+            tab: Tab::Music,
+            music_view: View::Songs,
+            video_view: View::Videos,
             query: String::new(),
+            music_favourites,
+            video_favourites,
+            converter: convert::Converter::default(),
+            quit_after_conversion: false,
             queue: vec![],
             qi: -1,
             queue_src: None,
@@ -260,7 +321,6 @@ impl App {
             playing: false,
             time: 0.0,
             dur: 0.0,
-            full: false,
             queue_open: false,
             video: None,
             video_ctl: None,
@@ -307,11 +367,47 @@ impl App {
 
     fn exit(&mut self) -> Task<Msg> {
         self.close_video(true);
+        if self.converter.batch.is_some() {
+            self.quit_after_conversion = true;
+            self.converter.cancel();
+            return Task::none();
+        }
         iced::exit()
     }
 
+    fn navigate(&mut self, view: View) {
+        if self.view == view {
+            return;
+        }
+        let tab = view.tab().unwrap_or(self.tab);
+        if self.tab == Tab::Videos && tab != Tab::Videos {
+            if let Some(video) = &self.video_ctl {
+                let _ = video.cmd.send(video::VCmd::Pause);
+            }
+            self.save_video_position();
+        }
+        self.tab = tab;
+        match view.tab() {
+            Some(Tab::Music) => self.music_view = view.clone(),
+            Some(Tab::Videos) => self.video_view = view.clone(),
+            _ => {}
+        }
+        self.view = view;
+        self.query.clear();
+        self.library_page = 0;
+        self.queue_open = false;
+        self.player.set_analyser(self.viz_visible() && self.playing);
+    }
+
     fn viz_visible(&self) -> bool {
-        self.full && self.video.is_none() && !self.hidden
+        self.view == View::MusicPlaying && self.video.is_none() && !self.hidden
+    }
+
+    fn update_video_eq(&self) {
+        if let Some(video) = &self.video_ctl {
+            let _ = video.cmd.send(video::VCmd::Equalizer(self.settings.video_eq, self.settings.video_preamp));
+        }
+        let _ = self.db.kv_set("settings", &self.settings);
     }
 
     // ------------------------------------------------------------ theme ---
@@ -339,6 +435,12 @@ impl App {
 
     fn toast(&mut self, m: impl Into<String>) {
         self.toast = Some((m.into(), Instant::now()));
+    }
+
+    pub fn matches_music(&self, track: &Track, favourites: bool, query: &str) -> bool {
+        (!favourites || self.music_favourites.contains(&track.id))
+            && (query.is_empty() || [&track.title, &track.artist, &track.album]
+                .iter().any(|value| value.to_lowercase().contains(query)))
     }
 
     pub fn track_by_id(&self, id: &str) -> Option<&Track> {
@@ -404,7 +506,7 @@ impl App {
             return;
         };
         self.qi = at;
-        self.close_video(false);
+        self.close_video(true);
         self.player.play(&t, 0.0);
         self.playing = true;
         self.time = 0.0;
@@ -704,7 +806,10 @@ impl App {
         self.qi = -1;
         self.queue_src = None;
         self.playing = false;
-        self.view = View::Albums;
+        self.music_favourites.clear();
+        self.video_favourites.clear();
+        self.video_view = View::Videos;
+        self.navigate(View::Songs);
     }
 
     // ------------------------------------------------------------ videos ---
@@ -713,7 +818,7 @@ impl App {
         self.close_video(true);
         self.player.stop();
         self.playing = false;
-        self.full = false;
+
         let stats = Arc::clone(&self.video_stats);
         let frame = self.video_frame.clone();
         match Video::spawn(stats, frame) {
@@ -725,6 +830,8 @@ impl App {
                 self.last_video_save = Instant::now();
                 self.video = Some(v);
                 self.video_ctl = Some(ctl);
+                self.update_video_eq();
+                self.navigate(View::VideoPlaying);
             }
             Err(e) => self.toast(e),
         }
@@ -806,6 +913,9 @@ impl App {
         if audio.is_empty() {
             return;
         }
+        if self.tab != Tab::Music {
+            self.navigate(View::MusicPlaying);
+        }
         let missing: Vec<String> = audio.iter()
             .filter(|path| !self.library_index.track_ids.contains_key(*path))
             .cloned()
@@ -865,7 +975,9 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
         }
         Msg::RawEvent(RawEvent::Key(key)) => raw_key(app, key),
         Msg::RawEvent(RawEvent::Dropped(path)) => {
-            if path.is_dir() {
+            if app.view == View::Convert {
+                return update(app, Msg::ConvertAdd(vec![path]));
+            } else if path.is_dir() {
                 app.start_scan(vec![path.to_string_lossy().into_owned()], "Scanning folders");
             } else if let Some(req) = library::describe_path(&path) {
                 app.external_selection.push_back(req);
@@ -875,7 +987,14 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
         }
         Msg::Tick => tick(app),
         Msg::VideoTick => {
-            let st = app.video_stats.lock().unwrap().clone();
+            let (st, filter_error) = {
+                let mut stats = app.video_stats.lock().unwrap();
+                let error = stats.filter_error.take();
+                (stats.clone(), error)
+            };
+            if let Some(error) = filter_error {
+                app.toast(error);
+            }
             app.video_ui.t = st.time;
             app.video_ui.d = st.duration;
             app.video_ui.paused = st.paused;
@@ -887,7 +1006,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
                 app.video_fullscreen = false;
                 return exit_fullscreen();
             }
-            if st.ended {
+            if st.ended && app.tab == Tab::Videos {
                 if let Some(next) = app.next_video.pop_front() {
                     app.open_external_video(next);
                     return Task::none();
@@ -906,11 +1025,31 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             }
             Task::none()
         }
+        Msg::PlayLibraryTrack(id) => {
+            let favourites = app.view == View::MusicFavourites;
+            let query = app.query.trim().to_lowercase();
+            let ids: Vec<_> = app.library_index.songs.iter()
+                .map(|&index| &app.tracks[index])
+                .filter(|track| app.matches_music(track, favourites, &query))
+                .map(|track| track.id.clone())
+                .collect();
+            if let Some(index) = ids.iter().position(|item| item == &id) {
+                app.play_list(ids, index, None);
+            }
+            Task::none()
+        }
         Msg::PlayList(ids, start, src) => {
             app.play_list(ids, start, src);
             Task::none()
         }
         Msg::Toggle => {
+            if app.video.is_some() {
+                app.close_video(true);
+                if app.qi >= 0 {
+                    app.load(app.qi);
+                    return Task::none();
+                }
+            }
             app.toggle();
             Task::none()
         }
@@ -979,9 +1118,103 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             app.remove_from_queue(i);
             Task::none()
         }
-        Msg::Go(v) => {
-            app.view = v;
-            app.library_page = 0;
+        Msg::Go(view) => {
+            app.navigate(view);
+            Task::none()
+        }
+        Msg::SwitchTab(tab) => {
+            let view = match tab {
+                Tab::Music => app.music_view.clone(),
+                Tab::Videos => app.video_view.clone(),
+                Tab::Convert => View::Convert,
+            };
+            app.navigate(view);
+            Task::none()
+        }
+        Msg::Favourite(tab, id) => {
+            let (favourites, key) = match tab {
+                Tab::Music => (&mut app.music_favourites, "music_favourites"),
+                Tab::Videos => (&mut app.video_favourites, "video_favourites"),
+                Tab::Convert => return Task::none(),
+            };
+            if !favourites.remove(&id) {
+                favourites.insert(id);
+            }
+            let _ = app.db.kv_set(key, favourites);
+            Task::none()
+        }
+        Msg::CompactMusic(compact) => {
+            app.settings.compact_music = compact;
+            save_settings(app);
+            Task::none()
+        }
+        Msg::VideoEqBand(index, value) => {
+            if let Some(band) = app.settings.video_eq.get_mut(index) {
+                *band = value;
+                app.update_video_eq();
+            }
+            Task::none()
+        }
+        Msg::VideoPreamp(value) => {
+            app.settings.video_preamp = value;
+            app.update_video_eq();
+            Task::none()
+        }
+        Msg::VideoEqPreset(bands, preamp) => {
+            app.settings.video_eq = bands;
+            app.settings.video_preamp = preamp;
+            app.update_video_eq();
+            Task::none()
+        }
+        #[cfg(windows)]
+        Msg::ConvertPickFiles => Task::perform(pick_convert_files(), Msg::ConvertAdd),
+        Msg::ConvertAdd(paths) => {
+            if !paths.is_empty() && app.converter.add(paths) == 0 && app.converter.batch.is_none() {
+                app.toast("Choose a local media file that is not already in the batch.");
+            }
+            Task::none()
+        }
+        Msg::ConvertInput(value) => {
+            app.converter.input = value;
+            Task::none()
+        }
+        Msg::ConvertAddInput => {
+            let input = app.converter.input.trim();
+            if app.converter.add(vec![std::path::PathBuf::from(input)]) > 0 {
+                app.converter.input.clear();
+            } else {
+                app.toast("Choose a local media file that is not already in the batch.");
+            }
+            Task::none()
+        }
+        #[cfg(windows)]
+        Msg::ConvertPickFolder => Task::perform(rfd_pick_folders(), |folders| {
+            folders.first().map_or(Msg::NoOp, |folder| Msg::ConvertOutput(folder.to_string_lossy().into_owned()))
+        }),
+        Msg::ConvertOutput(value) => {
+            app.converter.output = value;
+            Task::none()
+        }
+        Msg::ConvertPreset(preset) => {
+            if app.converter.batch.is_none() {
+                app.converter.preset = preset;
+            }
+            Task::none()
+        }
+        Msg::ConvertStart => {
+            if let Err(error) = app.converter.start() {
+                app.toast(error.to_string());
+            }
+            Task::none()
+        }
+        Msg::ConvertCancel => {
+            app.converter.cancel();
+            Task::none()
+        }
+        Msg::ConvertClear => {
+            if app.converter.batch.is_none() {
+                app.converter.jobs.clear();
+            }
             Task::none()
         }
         Msg::Search(q) => {
@@ -1001,8 +1234,8 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             Task::none()
         }
         Msg::ToggleFull => {
-            app.full = !app.full;
-            app.player.set_analyser(app.viz_visible() && app.playing);
+            let view = if app.view == View::MusicPlaying { View::Songs } else { View::MusicPlaying };
+            app.navigate(view);
             Task::none()
         }
         Msg::PlaylistModal(track) => {
@@ -1092,6 +1325,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             app.next_video.clear();
             app.after_videos.clear();
             app.video_fullscreen = false;
+            app.navigate(View::Videos);
             exit_fullscreen()
         }
         Msg::VideoToggle => {
@@ -1199,6 +1433,10 @@ fn save_settings(app: &mut App) {
 // -------------------------------------------------------------- housekeeping ---
 
 fn tick(app: &mut App) -> Task<Msg> {
+    app.converter.poll();
+    if app.quit_after_conversion && app.converter.batch.is_none() {
+        return iced::exit();
+    }
     // player events
     let mut ended = false;
     loop {
@@ -1308,12 +1546,13 @@ pub fn subscription(app: &App) -> iced::Subscription<Msg> {
     ];
     if app.playing || app.player.has_track() || app.scan.is_some() || app.open_after.is_some()
         || app.toast.is_some() || app.pending_auto_next.is_some() || !app.queued_scan.is_empty()
+        || app.converter.batch.is_some() || app.quit_after_conversion
     {
         let interval = if app.hidden && app.open_after.is_none() { 250 } else { 100 };
         subs.push(iced::time::every(Duration::from_millis(interval)).map(|_| Msg::Tick));
     }
     if app.video.is_some() && !app.hidden {
-        let interval = if app.video_ui.paused { 100 } else { 40 };
+        let interval = if app.view == View::VideoPlaying && !app.video_ui.paused { 40 } else { 150 };
         subs.push(iced::time::every(Duration::from_millis(interval)).map(|_| Msg::VideoTick));
     }
     subs.push(iced::event::listen_with(|event, status, _window| match event {
@@ -1337,13 +1576,14 @@ fn exit_fullscreen() -> Task<Msg> {
 
 fn raw_key(app: &mut App, key: iced::keyboard::Key) -> Task<Msg> {
     use iced::keyboard::{Key, key::Named};
-    if app.video.is_some() {
+    if app.video.is_some() && app.view == View::VideoPlaying {
         let msg = match key {
             Key::Named(Named::Space) => Some(Msg::VideoToggle),
             Key::Named(Named::ArrowLeft) => Some(Msg::VideoSeekBy(-5.0)),
             Key::Named(Named::ArrowRight) => Some(Msg::VideoSeekBy(5.0)),
             Key::Named(Named::ArrowUp) => Some(Msg::SetVolume((app.settings.volume + 0.05).min(1.0))),
             Key::Named(Named::ArrowDown) => Some(Msg::SetVolume((app.settings.volume - 0.05).max(0.0))),
+            Key::Named(Named::Escape) if app.video_fullscreen => Some(Msg::VideoFullscreen),
             Key::Named(Named::Escape) => Some(Msg::VideoClose),
             Key::Character(c) => match c.as_str() {
                 "k" => Some(Msg::VideoToggle),
@@ -1360,14 +1600,9 @@ fn raw_key(app: &mut App, key: iced::keyboard::Key) -> Task<Msg> {
             None => Task::none(),
         };
     }
-    if app.full {
-        if key == Key::Named(Named::Escape) {
-            return update(app, Msg::ToggleFull);
-        }
-        return Task::none();
-    }
     match key {
-        Key::Named(Named::Space) => update(app, Msg::Toggle),
+        Key::Named(Named::Escape) if app.view == View::MusicPlaying => update(app, Msg::ToggleFull),
+        Key::Named(Named::Space) if app.tab == Tab::Music => update(app, Msg::Toggle),
         _ => Task::none(),
     }
 }
@@ -1479,6 +1714,17 @@ pub async fn rfd_pick_folders() -> Vec<std::path::PathBuf> {
 #[cfg(not(windows))]
 pub async fn rfd_pick_folders() -> Vec<std::path::PathBuf> {
     vec![]
+}
+
+#[cfg(windows)]
+async fn pick_convert_files() -> Vec<std::path::PathBuf> {
+    rfd::AsyncFileDialog::new()
+        .pick_files()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|file| file.path().to_owned())
+        .collect()
 }
 
 #[cfg(windows)]

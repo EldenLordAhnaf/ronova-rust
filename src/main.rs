@@ -6,6 +6,7 @@
 // libmpv, playlists, themes. No network requests, no telemetry.
 
 mod app;
+mod convert;
 mod desktop;
 mod library;
 mod models;

@@ -75,6 +75,12 @@ pub struct Settings {
     pub volume: f32,
     pub eq: [f32; 10],
     pub preamp: f32,
+    #[serde(default)]
+    pub video_eq: [f32; 10],
+    #[serde(default)]
+    pub video_preamp: f32,
+    #[serde(default)]
+    pub compact_music: bool,
     pub theme_id: String,
     #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
@@ -97,6 +103,9 @@ impl Default for Settings {
             volume: 0.8,
             eq: [0.0; 10],
             preamp: 0.0,
+            video_eq: [0.0; 10],
+            video_preamp: 0.0,
+            compact_music: false,
             theme_id: DEFAULT_THEME.into(),
             close_to_tray: default_close_to_tray(),
             dsp_id: "dsp-flat".into(),

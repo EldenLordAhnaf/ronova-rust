@@ -1,6 +1,6 @@
 ; Ronova installer (NSIS 3, Modern UI 2)
 ;
-; Build:  makensis /DVERSION=1.2.0 installer.nsi     (VERSION must be numeric x.y.z)
+; Build:  makensis /DVERSION=1.3.0 installer.nsi     (VERSION must be numeric x.y.z)
 ; Expects dist\ronova.exe, dist\README.txt and dist\libmpv-2.dll.
 ;
 ; What it does: installs to Program Files, adds Start menu (+ optional desktop)
@@ -20,7 +20,7 @@ SetCompressor /SOLID lzma
 !define APP_KEY "Software\${APPNAME}"
 
 !ifndef VERSION
-  !define VERSION "1.2.0"
+  !define VERSION "1.3.0"
 !endif
 
 Name "${APPNAME}"

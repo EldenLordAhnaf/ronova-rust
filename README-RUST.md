@@ -80,6 +80,25 @@ The build fails if the installer cannot be produced.
 - Video keys: Space/K play, ←/→ seek 5s, J/L seek 10s, M mute, B add marker, Esc close.
 - Open the data folder from Settings.
 
+## Music, Videos and Convert
+
+- **Music** has Now Playing, the library in List or Compact view, Artists,
+  Albums, the music equalizer, custom playlists and Favourites.
+- **Videos** has Now Playing, the video library, folders, a separate video
+  equalizer and Favourites. Leaving the Videos tab pauses video playback.
+- **Convert** accepts media files and supports audio extraction, MP4 and WebM
+  encoding, and MP4 remuxing. Choose an existing output folder or use the source
+  folder. Ronova adds a suffix to each output name.
+
+The converter looks for `ffmpeg` and `ffprobe` beside the executable or on PATH.
+On Windows, use a build with the encoders required by your presets (for example,
+`libx264` for H.264 and `libvpx-vp9` for WebM). Run the conversion test with both
+programs on PATH:
+
+```sh
+cargo test --locked converts_audio_video_and_remuxes -- --ignored
+```
+
 ## Known limits (v1)
 
 - Visualizer/DSP **JavaScript plugins** from the Electron version do not carry over;

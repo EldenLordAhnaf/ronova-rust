@@ -95,6 +95,7 @@ pub struct VStats {
     pub width: i64,
     pub height: i64,
     pub err: Option<String>,
+    pub filter_error: Option<String>,
 }
 
 /// A frame-slot wrapper (so the App can hold it without needing Debug on Handle).
@@ -110,8 +111,8 @@ impl std::fmt::Debug for FrameSlot {
 pub enum VCmd {
     Open(String, f64, f64), // path, volume 0..1, resume position
     Toggle,
-    #[cfg(windows)]
     Pause,
+    Equalizer([f32; 10], f32),
     Seek(f64),
     SeekBy(f64),
     Speed(f64),
@@ -350,8 +351,13 @@ fn worker(rx: Receiver<VCmd>, stats: &Mutex<VStats>, frame: FrameSlot) -> Result
                             set_flag(mpv, "pause", !p);
                         }
                     }
-                    #[cfg(windows)]
                     VCmd::Pause => set_flag(mpv, "pause", true),
+                    VCmd::Equalizer(bands, preamp) => {
+                        let chain = equalizer_filter(bands, preamp);
+                        if let Err(error) = run_command(&["af", "set", &chain]) {
+                            stats.lock().unwrap().filter_error = Some(format!("Video equalizer: {error}"));
+                        }
+                    }
                     VCmd::Seek(t) => {
                         set_f64(mpv, "time-pos", t.max(0.0));
                     }
@@ -474,6 +480,19 @@ fn worker(rx: Receiver<VCmd>, stats: &Mutex<VStats>, frame: FrameSlot) -> Result
     Ok(())
 }
 
+fn equalizer_filter(bands: [f32; 10], preamp: f32) -> String {
+    let mut filters = Vec::new();
+    if preamp.abs() > 0.01 {
+        filters.push(format!("volume={preamp:.2}dB"));
+    }
+    for (frequency, gain) in crate::models::EQ_FREQS.iter().zip(bands) {
+        if gain.abs() > 0.01 {
+            filters.push(format!("equalizer=f={frequency}:t=o:w=1:g={gain:.2}"));
+        }
+    }
+    if filters.is_empty() { String::new() } else { format!("lavfi=[{}]", filters.join(",")) }
+}
+
 fn parse_tracks(json: &str) -> Vec<VTrack> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return vec![] };
     let mut out = vec![];
@@ -532,10 +551,16 @@ mod tests {
             }
         };
 
+        let mut bands = [0.0; 10];
+        bands[3] = 3.0;
+        commands.send(VCmd::Equalizer(bands, -2.0)).unwrap();
         commands.send(VCmd::Open(path, 0.0, 0.0)).unwrap();
         wait_for(&|st| st.loaded && st.duration >= 5.0 && frame.0.lock().unwrap().is_some());
+        assert!(stats.lock().unwrap().filter_error.is_none());
+        commands.send(VCmd::Equalizer([0.0; 10], 0.0)).unwrap();
         commands.send(VCmd::Toggle).unwrap();
         wait_for(&|st| st.paused);
+        assert!(stats.lock().unwrap().filter_error.is_none());
         frame.0.lock().unwrap().take();
         commands.send(VCmd::Seek(2.5)).unwrap();
         wait_for(&|st| (st.time - 2.5).abs() < 0.3 && frame.0.lock().unwrap().is_some());

@@ -260,61 +260,34 @@ pub fn pill<'a>(p: &'static Palette, label: impl Into<E<'a>>, msg: Option<Msg>, 
         .into()
 }
 
-/// Circular raised button holding `content` (usually an icon).
-pub fn round_btn<'a>(p: &'static Palette, content: impl Into<E<'a>>, msg: Option<Msg>, size: f32, depth: f32) -> E<'a> {
-    let r = size / 2.0;
-    raised(p,
-        button(container(content).center_x(Length::Fill).center_y(Length::Fill))
-            .on_press_maybe(msg)
-            .width(Length::Fixed(size))
-            .height(Length::Fixed(size))
-            .padding(0)
-            .style(move |_, s| ghost(p, s, r)),
-        r,
-        depth,
-    )
-}
-
-/// Circular accent button (play / pause).
+/// Circular transport buttons use tonal state changes on the playback bar.
 pub fn round_accent<'a>(p: &'static Palette, content: impl Into<E<'a>>, msg: Option<Msg>, size: f32) -> E<'a> {
-    let r = size / 2.0;
     button(container(content).center_x(Length::Fill).center_y(Length::Fill))
         .on_press_maybe(msg)
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .padding(0)
         .style(move |_, status| {
-            let mut style = accent_btn(p, status, r);
-            if status == button::Status::Active {
-                style.shadow = shadow(with_alpha(shade_dark(p), 0.65), 1.0, 0.65);
-            }
+            let mut style = accent_btn(p, status, size / 2.0);
+            style.border.width = 1.0;
+            style.border.color = with_alpha(p.on_primary, 0.16);
             style
         })
         .into()
 }
 
-/// Circular toggle: pressed in when on, raised when off.
 pub fn round_toggle<'a>(p: &'static Palette, content: impl Into<E<'a>>, on: bool, msg: Msg, size: f32) -> E<'a> {
-    let r = size / 2.0;
-    let b = button(container(content).center_x(Length::Fill).center_y(Length::Fill))
+    button(container(content).center_x(Length::Fill).center_y(Length::Fill))
         .on_press(msg)
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
-        .padding(0);
-    if on {
-        inset(p, b.style(move |_, s| flat_toggle_on(p, s, r)), r, Length::Shrink, Length::Shrink)
-    } else {
-        raised(p, b.style(move |_, s| ghost(p, s, r)), r, 0.55)
-    }
-}
-
-fn flat_toggle_on(p: &'static Palette, status: button::Status, r: f32) -> button::Style {
-    button::Style {
-        background: matches!(status, button::Status::Hovered).then(|| Background::Color(with_alpha(shade_light(p), 0.20))),
-        text_color: accent(p),
-        border: rounded(r),
-        ..Default::default()
-    }
+        .padding(0)
+        .style(move |_, status| {
+            let mut style = nav_btn(p, status, on);
+            style.border = rounded(size / 2.0);
+            style
+        })
+        .into()
 }
 
 /// On/off switch: pressed-in track, accent knob when on.
@@ -411,11 +384,12 @@ pub enum Ico {
     Close,
     Plus,
     Back,
-    Down,
     Full,
     PlaylistAdd,
     Folder,
     Note,
+    Heart,
+    HeartFilled,
 }
 
 pub struct Icon {
@@ -552,7 +526,6 @@ impl<Message: std::fmt::Debug + Send + 'static> canvas::Program<Message> for Ico
                 line(&mut f, &[(5.0, 12.0), (19.0, 12.0)]);
             }
             Ico::Back => line(&mut f, &[(14.5, 5.5), (8.0, 12.0), (14.5, 18.5)]),
-            Ico::Down => line(&mut f, &[(5.5, 9.0), (12.0, 15.5), (18.5, 9.0)]),
             Ico::Full => {
                 line(&mut f, &[(4.5, 9.0), (4.5, 4.5), (9.0, 4.5)]);
                 line(&mut f, &[(15.0, 4.5), (19.5, 4.5), (19.5, 9.0)]);
@@ -571,6 +544,21 @@ impl<Message: std::fmt::Debug + Send + 'static> canvas::Program<Message> for Ico
                     &poly(&[(3.5, 7.0), (9.5, 7.0), (11.5, 9.0), (20.5, 9.0), (20.5, 18.5), (3.5, 18.5)], true),
                     stroke().with_width(1.8 * s),
                 );
+            }
+            Ico::Heart | Ico::HeartFilled => {
+                let path = canvas::Path::new(|b| {
+                    b.move_to(p(12.0, 21.0));
+                    b.bezier_curve_to(p(7.0, 17.0), p(2.0, 13.0), p(2.0, 8.6));
+                    b.bezier_curve_to(p(2.0, 3.7), p(8.5, 2.4), p(12.0, 6.9));
+                    b.bezier_curve_to(p(15.5, 2.4), p(22.0, 3.7), p(22.0, 8.6));
+                    b.bezier_curve_to(p(22.0, 13.0), p(17.0, 17.0), p(12.0, 21.0));
+                    b.close();
+                });
+                if self.kind == Ico::HeartFilled {
+                    f.fill(&path, c);
+                } else {
+                    f.stroke(&path, stroke());
+                }
             }
             Ico::Note => {
                 f.fill(&canvas::Path::circle(p(8.0, 17.5), 2.8 * s), c);

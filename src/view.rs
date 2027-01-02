@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use iced::widget::{button, canvas, container, image, row, slider, text, text_input, vertical_slider};
 use iced::{Alignment, Element, Length, Padding};
 
-use crate::app::{App, Msg, Patch, View, VizData};
+use crate::app::{App, Msg, Patch, Tab, View, VizData};
+use crate::convert::{Preset, Status};
 use crate::library::AlbumGroup;
 use crate::models::*;
 use crate::neo::{self, Ico};
@@ -24,18 +25,23 @@ pub fn view(app: &App) -> E<'_> {
         return iced::widget::horizontal_space().into();
     }
     let p = app.palette();
-    if app.video.is_some() {
+    if app.video_fullscreen && app.video.is_some() {
         return video_view(app);
     }
-    let main = iced::widget::column![top_bar(app), row![sidebar(app), content(app)].height(Length::Fill)]
+    let body = if app.tab == Tab::Convert || app.view == View::Settings {
+        content(app)
+    } else {
+        row![sidebar(app), container(content(app)).width(Length::Fill)]
+            .height(Length::Fill)
+            .into()
+    };
+    let mut main = iced::widget::column![top_bar(app), container(body).height(Length::Fill)]
         .width(Length::Fill)
         .height(Length::Fill);
-    let main = if current_track(app).is_some() { main.push(dock(app)) } else { main };
-
-    let mut s = iced::widget::stack![main];
-    if app.full {
-        s = s.push(full_player(app));
+    if (app.video.is_none() || app.tab == Tab::Music) && current_track(app).is_some() {
+        main = main.push(dock(app));
     }
+    let mut s = iced::widget::stack![main.push(bottom_tabs(app))];
     if app.queue_open {
         s = s.push(queue_panel(app));
     }
@@ -87,81 +93,146 @@ fn section<'a>(p: &'static Palette, title: &str, body: iced::widget::Column<'a, 
 
 fn top_bar(app: &App) -> E<'_> {
     let p = app.palette();
-    row![
-        row![ic(Ico::Note, 24.0, neo::accent(p)), tx("Ronova", 20.0, p.text).font(bold())]
+    let mut bar = row![
+        row![ic(Ico::Note, 22.0, p.primary), tx("Ronova", 21.0, p.text).font(bold())]
             .spacing(10)
             .align_y(Alignment::Center),
         iced::widget::horizontal_space(),
-        text_input("Search library…", &app.query)
-            .on_input(Msg::Search)
-            .width(Length::Fixed(290.0))
-            .size(13)
-            .padding(Padding::new(10.0).left(18).right(18))
-            .style(move |_, s| neo::input_style(p, s)),
-    ]
-    .padding(Padding { top: 18.0, right: 28.0, bottom: 4.0, left: 30.0 })
-    .spacing(12)
+    ].spacing(12).align_y(Alignment::Center);
+    if matches!(app.view, View::Albums | View::Artists | View::Songs | View::MusicFavourites
+        | View::Videos | View::VideoFolders | View::VideoFolder(_) | View::VideoFavourites)
+    {
+        bar = bar.push(
+            text_input("Search library…", &app.query)
+                .on_input(Msg::Search)
+                .width(Length::Fixed(240.0))
+                .size(13)
+                .padding([9, 12])
+                .style(move |_, status| neo::input_style(p, status)),
+        );
+    }
+    bar.push(
+        button(tx("Settings", 13.0, p.text_muted))
+            .on_press(Msg::Go(View::Settings))
+            .padding([9, 12])
+            .style(move |_, status| neo::nav_btn(p, status, app.view == View::Settings)),
+    )
+    .padding(Padding { top: 14.0, right: 24.0, bottom: 12.0, left: 22.0 })
     .width(Length::Fill)
-    .align_y(Alignment::Center)
     .into()
 }
 
-// -------------------------------------------------------------- sidebar ---
-
-fn sidebar(app: &App) -> E<'_> {
+fn bottom_tabs(app: &App) -> E<'_> {
     let p = app.palette();
-    let items: [(View, &str); 7] = [
-        (View::Albums, "Albums"),
-        (View::Artists, "Artists"),
-        (View::Songs, "Songs"),
-        (View::Playlists, "Playlists"),
-        (View::Videos, "Videos"),
-        (View::Plugins, "Presets"),
-        (View::Settings, "Settings"),
-    ];
-    let mut c = iced::widget::column![].spacing(6).padding(14);
-    for (v, label) in items {
-        let active = view_kind_eq(&app.view, &v) || std::mem::discriminant(&app.view) == std::mem::discriminant(&v);
-        c = c.push(
-            button(
-                tx(label, 14.0, if active { neo::accent(p) } else { p.text_muted }).font(if active { bold() } else { regular() }),
-            )
-            .on_press(Msg::Go(v.clone()))
-            .padding(Padding::new(12.0).left(18))
-            .width(Length::Fill)
-            .style(move |_, s| neo::nav_btn(p, s, active)),
+    let mut tabs = row![].spacing(8).width(Length::Fill);
+    for (tab, label, icon) in [
+        (Tab::Music, "Music", Ico::Note),
+        (Tab::Videos, "Videos", Ico::Play),
+        (Tab::Convert, "Convert", Ico::Repeat),
+    ] {
+        let active = app.tab == tab;
+        let color = if active { p.primary } else { p.text_muted };
+        let label = row![ic(icon, 17.0, color), tx(label, 14.0, color).font(bold())]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        tabs = tabs.push(
+            button(container(label).center_x(Length::Fill))
+                .width(Length::FillPortion(1))
+                .on_press(Msg::SwitchTab(tab))
+                .padding([11, 14])
+                .style(move |_, status| neo::nav_btn(p, status, active)),
         );
     }
-    container(
-        container(c)
-            .width(Length::Fixed(192.0))
-            .height(Length::Fill)
-            .style(move |_| neo::panel(p.mantle, neo::R_PANEL)),
-    )
-    .padding(Padding { top: 10.0, right: 8.0, bottom: 16.0, left: 22.0 })
-        .height(Length::Fill)
+    container(tabs)
+        .padding([8, 20])
+        .style(move |_| neo::panel(p.mantle, 0.0))
+        .width(Length::Fill)
         .into()
 }
 
-fn view_kind_eq(a: &View, b: &View) -> bool {
-    matches!((a, b), (View::Album(_), View::Albums) | (View::Artist(_), View::Artists) | (View::Playlist(_), View::Playlists))
+fn sidebar(app: &App) -> E<'_> {
+    const MUSIC: &[(View, &str, Ico)] = &[
+        (View::MusicPlaying, "Now Playing", Ico::Play),
+        (View::Songs, "Library", Ico::Note),
+        (View::Artists, "Artists", Ico::PlaylistAdd),
+        (View::Albums, "Albums", Ico::Queue),
+        (View::MusicEq, "Equalizer", Ico::Volume),
+        (View::Playlists, "Playlist", Ico::Plus),
+        (View::MusicFavourites, "Favourites", Ico::Heart),
+    ];
+    const VIDEOS: &[(View, &str, Ico)] = &[
+        (View::VideoPlaying, "Now Playing", Ico::Play),
+        (View::Videos, "Library", Ico::Queue),
+        (View::VideoFolders, "Folder", Ico::Folder),
+        (View::VideoEq, "Equalizer", Ico::Volume),
+        (View::VideoFavourites, "Favourites", Ico::Heart),
+    ];
+    let p = app.palette();
+    let items = if app.tab == Tab::Music { MUSIC } else { VIDEOS };
+    let mut links = iced::widget::column![].spacing(4);
+    for (view, label, icon) in items {
+        let active = &app.view == view || matches!((&app.view, view),
+            (View::Album(_), View::Albums) | (View::Artist(_), View::Artists)
+            | (View::Playlist(_), View::Playlists) | (View::VideoFolder(_), View::VideoFolders));
+        let tint = if active { p.primary } else { p.text_muted };
+        links = links.push(
+            button(row![ic(*icon, 16.0, tint), tx(*label, 14.0, tint)].spacing(10).align_y(Alignment::Center))
+                .on_press(Msg::Go(view.clone()))
+                .padding([10, 11])
+                .width(Length::Fill)
+                .style(move |_, status| neo::nav_btn(p, status, active)),
+        );
+    }
+    container(
+        container(links)
+            .width(Length::Fixed(172.0))
+            .height(Length::Fill)
+            .padding(8)
+            .style(move |_| neo::panel(p.mantle, 14.0)),
+    )
+    .padding(Padding { top: 4.0, right: 6.0, bottom: 12.0, left: 14.0 })
+    .height(Length::Fill)
+    .into()
 }
-
-// -------------------------------------------------------------- content ---
 
 fn content(app: &App) -> E<'_> {
     match &app.view {
+        View::MusicPlaying => full_player(app),
+        View::MusicEq => equalizer_view(app, false),
+        View::MusicFavourites => songs_view(app, true),
         View::Albums => albums_view(app),
         View::Album(key) => album_detail(app, key),
         View::Artists => artists_view(app),
         View::Artist(name) => artist_detail(app, name),
-        View::Songs => songs_view(app),
+        View::Songs => songs_view(app, false),
         View::Playlists => playlists_view(app),
         View::Playlist(id) => playlist_detail(app, id),
-        View::Videos => videos_view(app),
-        View::Plugins => plugins_view(app),
+        View::Videos => videos_view(app, None, false),
+        View::VideoPlaying if app.video.is_some() => video_view(app),
+        View::VideoPlaying => empty_page(app, "Nothing playing", "Choose a video from your library.", "Video library", Msg::Go(View::Videos)),
+        View::VideoFolders => video_folders(app),
+        View::VideoFolder(path) => videos_view(app, Some(path), false),
+        View::VideoEq => equalizer_view(app, true),
+        View::VideoFavourites => videos_view(app, None, true),
+        View::Convert => convert_view(app),
         View::Settings => settings_view(app),
     }
+}
+
+fn empty_page<'a>(app: &App, title: &str, detail: &str, label: &str, action: Msg) -> E<'a> {
+    let p = app.palette();
+    let body = iced::widget::column![
+        tx(title.to_owned(), 25.0, p.text).font(bold()),
+        tx(detail.to_owned(), 14.0, p.text_muted),
+        button(tx(label.to_owned(), 14.0, p.on_primary))
+            .on_press(action)
+            .padding([9, 15])
+            .style(move |_, status| neo::accent_btn(p, status, 12.0)),
+    ].spacing(12);
+    container(container(body).padding(24).style(move |_| neo::panel(p.surface, 16.0)))
+        .padding(page_padding())
+        .width(Length::Fill)
+        .into()
 }
 
 fn matches_query(app: &App, s: &str) -> bool {
@@ -170,32 +241,11 @@ fn matches_query(app: &App, s: &str) -> bool {
 }
 
 fn welcome(app: &App) -> E<'_> {
-    let p = app.palette();
-    container(
-        iced::widget::column![
-            neo::raised(p, container(ic(Ico::Note, 46.0, neo::accent(p))).padding(28), 38.0, 1.0),
-            tx("Your music and video, on your machine", 24.0, p.text).font(bold()),
-            tx(
-                "Add a folder (or drag one into this window) and Ronova will read the tags, artwork and video details. Nothing leaves your computer.",
-                13.0,
-                p.text_muted
-            )
-            .width(Length::Fill)
-            .align_x(iced::alignment::Horizontal::Center),
-            button(row![ic(Ico::Plus, 16.0, p.on_primary), tx("Add a folder", 14.0, p.on_primary)].spacing(8).align_y(Alignment::Center))
-                .on_press(Msg::PickFolders)
-                .padding(Padding::new(12.0).left(24).right(26))
-                .style(move |_, s| neo::accent_btn(p, s, neo::R_CTRL)),
-        ]
-        .spacing(20)
-        .align_x(Alignment::Center)
-        .max_width(480),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .center_x(Length::Fill)
-    .center_y(Length::Fill)
-    .into()
+    #[cfg(windows)]
+    let (label, action) = ("Add a folder", Msg::PickFolders);
+    #[cfg(not(windows))]
+    let (label, action) = ("Library settings", Msg::Go(View::Settings));
+    empty_page(app, "Build your music library", "Add a folder or drop music files here.", label, action)
 }
 
 // albums view ---------------------------------------------------------
@@ -373,22 +423,44 @@ fn artist_detail<'a>(app: &'a App, name: &str) -> E<'a> {
 
 // songs ----------------------------------------------------------------
 
-fn songs_view(app: &App) -> E<'_> {
+fn songs_view(app: &App, favourites: bool) -> E<'_> {
     let p = app.palette();
-    if app.tracks.is_empty() {
+    if app.tracks.is_empty() && !favourites {
         return welcome(app);
     }
+    let query = app.query.trim().to_lowercase();
     let songs: Vec<_> = app.library_index.songs.iter().map(|&index| &app.tracks[index])
-        .filter(|t| matches_query(app, &t.title) || matches_query(app, &t.artist) || matches_query(app, &t.album))
+        .filter(|track| app.matches_music(track, favourites, &query))
         .collect();
-    let (range, controls) = library_page(app, "Songs", songs.len());
+    let title = if favourites { "Favourites" } else { "Music library" };
+    let (range, controls) = library_page(app, title, songs.len());
     let offset = range.start;
-    let mut rows = iced::widget::column![].spacing(4).padding(page_padding());
+    let compact = app.settings.compact_music;
+    let mode = row![
+        tx(format!("{} {}", songs.len(), if songs.len() == 1 { "track" } else { "tracks" }), 13.0, p.text_muted),
+        iced::widget::horizontal_space(),
+        button(tx("List", 13.0, p.text)).on_press(Msg::CompactMusic(false)).padding([6, 10])
+            .style(move |_, status| neo::nav_btn(p, status, !compact)),
+        button(tx("Compact", 13.0, p.text)).on_press(Msg::CompactMusic(true)).padding([6, 10])
+            .style(move |_, status| neo::nav_btn(p, status, compact)),
+    ].spacing(6).align_y(Alignment::Center);
+    let mut rows = iced::widget::column![
+        mode,
+        row![
+            tx("Title", 12.0, p.text_muted).width(Length::FillPortion(4)),
+            tx("Album", 12.0, p.text_muted).width(Length::FillPortion(3)),
+        ].padding([6, 12]),
+    ].spacing(6).padding(page_padding());
     for (i, track) in songs[range].iter().enumerate() {
         rows = rows.push(track_row(app, track, offset + i, true, None));
     }
     if songs.is_empty() {
-        rows = rows.push(tx("No songs match.", 13.0, p.text_muted));
+        let text = if favourites && app.query.is_empty() {
+            "Use the heart beside a track to add it to Favourites."
+        } else {
+            "No tracks match your search."
+        };
+        rows = rows.push(tx(text, 13.0, p.text_muted));
     }
     iced::widget::column![controls, page_scroll(p, rows)].into()
 }
@@ -396,7 +468,12 @@ fn songs_view(app: &App) -> E<'_> {
 /// Lists stay flat (cheap to draw, easy to scan); only the playing row is pressed in.
 fn track_row<'a>(app: &'a App, t: &Track, i: usize, show_album: bool, pl_id: Option<String>) -> E<'a> {
     let p = app.palette();
-    let ids = vec![t.id.clone()];
+    let compact = app.settings.compact_music && matches!(app.view, View::Songs | View::MusicFavourites);
+    let play = if matches!(app.view, View::Songs | View::MusicFavourites) {
+        Msg::PlayLibraryTrack(t.id.clone())
+    } else {
+        Msg::PlayList(vec![t.id.clone()], 0, None)
+    };
     let is_current = current_track(app).map(|c| c.id == t.id).unwrap_or(false);
     let num: E<'a> = if is_current && app.playing {
         ic(Ico::Play, 14.0, neo::accent(p))
@@ -404,14 +481,28 @@ fn track_row<'a>(app: &'a App, t: &Track, i: usize, show_album: bool, pl_id: Opt
         tx(format!("{}", i + 1), 12.0, if is_current { neo::accent(p) } else { p.text_muted }).into()
     };
     let title_col = if is_current { neo::accent(p) } else { p.text };
+    let meta: E<'_> = if compact {
+        tx(format!("{} · {}", t.title, t.artist), 13.0, title_col).into()
+    } else {
+        iced::widget::column![tx(t.title.clone(), 14.0, title_col), tx(t.artist.clone(), 12.0, p.text_muted)]
+            .spacing(1).into()
+    };
+    let cover = if compact {
+        iced::widget::Space::new(0, 0).into()
+    } else {
+        art_block(p, app.cover(t.art_key.as_deref()), 33.0, false)
+    };
     let mut r = row![
         button(container(num).center_x(Length::Fixed(26.0)))
-            .on_press(Msg::PlayList(ids, 0, None))
+            .on_press(play.clone())
             .padding(4)
             .style(move |_, s| btn_clear(p, s)),
-        iced::widget::column![tx(t.title.clone(), 14.0, title_col), tx(t.artist.clone(), 12.0, p.text_muted)]
-            .spacing(1)
-            .width(Length::FillPortion(4)),
+        cover,
+        button(meta)
+            .on_press(play)
+            .padding([3, 6])
+            .width(Length::FillPortion(4))
+            .style(move |_, status| neo::flat_btn(p, status)),
     ]
     .spacing(12)
     .align_y(Alignment::Center);
@@ -420,7 +511,7 @@ fn track_row<'a>(app: &'a App, t: &Track, i: usize, show_album: bool, pl_id: Opt
     }
     r = r.push(tx(format!("{} kbps", t.bitrate.unwrap_or(0)), 11.0, p.text_muted).width(Length::Fixed(66.0)));
     r = r.push(tx(fmt_time(t.duration), 12.0, p.text_muted).width(Length::Fixed(48.0)));
-    let mut acts = row![].spacing(0);
+    let mut acts = row![favourite_button(app, Tab::Music, &t.id)].spacing(0);
     acts = acts.push(ibtn(p, Ico::Plus, 15.0, p.text_muted, Msg::Enqueue(t.id.clone())));
     acts = acts.push(ibtn(p, Ico::PlaylistAdd, 15.0, p.text_muted, Msg::PlaylistModal(Some(t.id.clone()))));
     acts = acts.push(ibtn(p, Ico::Folder, 15.0, p.text_muted, Msg::Reveal(t.path.clone())));
@@ -429,7 +520,7 @@ fn track_row<'a>(app: &'a App, t: &Track, i: usize, show_album: bool, pl_id: Opt
     }
     r = r.push(acts);
     container(r)
-        .padding(Padding::new(6.0).left(10).right(8))
+        .padding(Padding::new(if compact { 2.0 } else { 6.0 }).left(10).right(8))
         .width(Length::Fill)
         .style(move |_| if is_current { neo::panel(p.surface, 10.0) } else { container::Style::default() })
         .into()
@@ -518,69 +609,229 @@ fn playlist_detail<'a>(app: &'a App, id: &str) -> E<'a> {
 
 // videos ---------------------------------------------------------------
 
-fn videos_view(app: &App) -> E<'_> {
+fn favourite_button(app: &App, tab: Tab, id: &str) -> Element<'static, Msg> {
     let p = app.palette();
-    let mut c = iced::widget::column![tx("Videos", 28.0, p.text).font(bold())].spacing(16).padding(page_padding());
-    if app.videos.is_empty() {
-        c = c.push(tx("No videos. Add a folder with video files in Settings.", 13.0, p.text_muted));
-    }
-    for v in &app.videos {
-        if !matches_query(app, &v.title) {
-            continue;
-        }
-        let res = if v.height > 0 {
-            if v.height >= 2000 { " · 4K".to_string() } else { format!(" · {}p", v.height) }
-        } else {
-            String::new()
-        };
-        let dur = if v.duration > 0.0 { format!(" · {}", fmt_time(v.duration)) } else { String::new() };
-        c = c.push(neo::raised_sized(p,
-            container(
-                row![
-                    iced::widget::column![
-                        tx(v.title.clone(), 14.0, p.text).font(bold()),
-                        tx(format!("{} · {} MB{}{}", v.ext, v.size / (1024 * 1024), res, dur), 12.0, p.text_muted),
-                    ]
-                    .spacing(3)
-                    .width(Length::Fill),
-                    button(row![ic(Ico::Play, 14.0, p.on_primary), tx("Open", 13.0, p.on_primary)].spacing(6).align_y(Alignment::Center))
-                        .on_press(Msg::OpenVideo(v.clone()))
-                        .padding(Padding::new(9.0).left(16).right(18))
-                        .style(move |_, s| neo::accent_btn(p, s, neo::R_CTRL)),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-            )
-            .padding(16),
-            neo::R_CARD,
-            0.6,
-            Length::Fill,
-            Length::Shrink,
-        ));
-    }
-    scroll(p, c)
+    let selected = match tab {
+        Tab::Music => app.music_favourites.contains(id),
+        Tab::Videos => app.video_favourites.contains(id),
+        Tab::Convert => false,
+    };
+    let color = if selected { p.primary } else { p.text_muted };
+    let heart = if selected { Ico::HeartFilled } else { Ico::Heart };
+    let label = if selected { "Remove from Favourites" } else { "Add to Favourites" };
+    iced::widget::tooltip(
+        ibtn(p, heart, 16.0, color, Msg::Favourite(tab, id.to_owned())),
+        tx(label, 12.0, p.text),
+        iced::widget::tooltip::Position::Top,
+    )
+    .style(move |_| neo::panel(p.surface, 7.0))
+    .into()
 }
 
-// plugins / settings ---------------------------------------------------
-
-fn plugins_view(app: &App) -> E<'_> {
+fn videos_view<'a>(app: &'a App, folder: Option<&str>, favourites: bool) -> E<'a> {
     let p = app.palette();
-    let mut dsp = iced::widget::column![].spacing(6);
-    for d in BUILTIN_DSP.iter() {
-        dsp = dsp.push(setting_row(p, d.name, app.settings.dsp_id == d.id, Msg::Patch(Patch::Dsp(d.id.to_string()))));
+    let videos: Vec<_> = app.videos.iter()
+        .filter(|video| !favourites || app.video_favourites.contains(&video.id))
+        .filter(|video| folder.is_none_or(|path| std::path::Path::new(&video.path).parent() == Some(path.as_ref())))
+        .filter(|video| matches_query(app, &video.title))
+        .collect();
+    let title = if favourites { "Favourites" } else if folder.is_some() { "Folder" } else { "Video library" };
+    let (range, header) = library_page(app, title, videos.len());
+    let mut rows = iced::widget::column![].spacing(7).padding(page_padding());
+    if let Some(folder) = folder {
+        rows = rows.push(back_button(p, View::VideoFolders)).push(tx(folder.to_owned(), 13.0, p.text_muted));
     }
-    let mut viz = iced::widget::column![].spacing(6);
-    for v in BUILTIN_VIZ.iter() {
-        viz = viz.push(setting_row(p, v.name, app.settings.viz_id == v.id, Msg::Patch(Patch::Viz(v.id.to_string()))));
+    for video in &videos[range] {
+        let resolution = if video.height > 0 { format!(" · {}p", video.height) } else { String::new() };
+        let duration = if video.duration > 0.0 { format!(" · {}", fmt_time(video.duration)) } else { String::new() };
+        rows = rows.push(
+            container(row![
+                ic(Ico::Play, 18.0, p.primary),
+                iced::widget::column![
+                    tx(video.title.clone(), 15.0, p.text).font(bold()),
+                    tx(format!("{}{}{}", video.ext.to_uppercase(), resolution, duration), 12.0, p.text_muted),
+                ].spacing(3).width(Length::Fill),
+                favourite_button(app, Tab::Videos, &video.id),
+                ibtn(p, Ico::Folder, 16.0, p.text_muted, Msg::Reveal(video.path.clone())),
+                button(tx("Play", 13.0, p.on_primary))
+                    .padding([7, 12])
+                    .on_press(Msg::OpenVideo((*video).clone()))
+                    .style(move |_, status| neo::accent_btn(p, status, 10.0)),
+            ].spacing(12).align_y(Alignment::Center))
+            .padding([10, 12]).width(Length::Fill)
+            .style(move |_| neo::panel(p.surface, 11.0)),
+        );
     }
-    let c = iced::widget::column![
-        tx("Presets", 28.0, p.text).font(bold()),
-        section(p, "DSP presets", dsp),
-        section(p, "Visualizers", viz),
-    ]
-    .spacing(18)
-    .padding(page_padding());
-    scroll(p, c)
+    if videos.is_empty() {
+        let text = if favourites && app.query.is_empty() {
+            "Use the heart beside a video to add it to Favourites."
+        } else if app.videos.is_empty() {
+            "Add a folder in Settings or drop a video into Ronova."
+        } else {
+            "No videos match your search."
+        };
+        rows = rows.push(tx(text, 14.0, p.text_muted));
+    }
+    iced::widget::column![header, page_scroll(p, rows)].into()
+}
+
+fn video_folders(app: &App) -> E<'_> {
+    let p = app.palette();
+    let mut folders = std::collections::BTreeMap::<&std::path::Path, usize>::new();
+    for video in &app.videos {
+        if let Some(folder) = std::path::Path::new(&video.path).parent() {
+            if matches_query(app, &folder.to_string_lossy()) {
+                *folders.entry(folder).or_default() += 1;
+            }
+        }
+    }
+    let (range, header) = library_page(app, "Folders", folders.len());
+    let count = range.end - range.start;
+    let mut rows = iced::widget::column![].spacing(6).padding(page_padding());
+    for (path, videos) in folders.into_iter().skip(range.start).take(count) {
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+        let path = path.to_string_lossy().into_owned();
+        rows = rows.push(
+            button(row![
+                ic(Ico::Folder, 20.0, p.primary),
+                iced::widget::column![tx(name, 15.0, p.text), tx(path.clone(), 12.0, p.text_muted)]
+                    .spacing(3).width(Length::Fill),
+                tx(format!("{videos} {}", if videos == 1 { "video" } else { "videos" }), 13.0, p.text_muted),
+            ].spacing(13).align_y(Alignment::Center))
+            .on_press(Msg::Go(View::VideoFolder(path)))
+            .width(Length::Fill).padding([10, 12])
+            .style(move |_, status| neo::nav_btn(p, status, false)),
+        );
+    }
+    if count == 0 {
+        rows = rows.push(tx("No folders with matching videos.", 14.0, p.text_muted));
+    }
+    iced::widget::column![header, page_scroll(p, rows)].into()
+}
+
+fn equalizer_view(app: &App, video: bool) -> E<'_> {
+    let p = app.palette();
+    let (eq, preamp) = if video {
+        (app.settings.video_eq, app.settings.video_preamp)
+    } else {
+        (app.settings.eq, app.settings.preamp)
+    };
+    let title = if video { "Video equalizer" } else { "Music equalizer" };
+    let mut bands = row![].spacing(6).width(Length::Fill);
+    for (index, (frequency, gain)) in EQ_FREQS.iter().zip(eq).enumerate() {
+        bands = bands.push(
+            iced::widget::column![
+                tx(format!("{gain:+.0}"), 11.0, p.text_muted),
+                vertical_slider(-12.0..=12.0, gain, move |value| {
+                    if video { Msg::VideoEqBand(index, value) } else { Msg::SetEqBand(index, value) }
+                }).height(Length::Fixed(145.0)).style(move |_, status| neo::slider_style(p, status)),
+                tx(label_freq(*frequency), 11.0, p.text_muted),
+            ].spacing(9).align_x(Alignment::Center).width(Length::Fill),
+        );
+    }
+    let levels = iced::widget::column![
+        bands,
+        row![
+            tx("Preamp", 13.0, p.text_muted),
+            slider(-12.0..=12.0, preamp, move |value| {
+                if video { Msg::VideoPreamp(value) } else { Msg::SetPreamp(value) }
+            }).width(Length::Fill).style(move |_, status| neo::slider_style(p, status)),
+            tx(format!("{preamp:+.0} dB"), 12.0, p.text_muted),
+        ].spacing(10).align_y(Alignment::Center),
+    ].spacing(14);
+    let mut presets = iced::widget::column![].spacing(3);
+    for preset in &BUILTIN_DSP {
+        let active = preset.eq == eq && preset.preamp == preamp;
+        let action = if video {
+            Msg::VideoEqPreset(preset.eq, preset.preamp)
+        } else {
+            Msg::Patch(Patch::Dsp(preset.id.into()))
+        };
+        presets = presets.push(setting_row(p, preset.name, active, action));
+    }
+    scroll(p, iced::widget::column![
+        tx(title, 28.0, p.text).font(bold()),
+        section(p, "10-band equalizer", levels),
+        section(p, "Presets", presets),
+    ].spacing(14).padding(page_padding()))
+}
+
+fn convert_view(app: &App) -> E<'_> {
+    let p = app.palette();
+    let converter = &app.converter;
+    let busy = converter.batch.is_some();
+    let mut files = iced::widget::column![].spacing(8);
+    if !busy {
+        let path = row![
+            text_input("Local media file path", &converter.input)
+                .on_input(Msg::ConvertInput)
+                .on_submit(Msg::ConvertAddInput)
+                .padding(9)
+                .style(move |_, status| neo::input_style(p, status)),
+            button("Add path").on_press(Msg::ConvertAddInput).padding([8, 12])
+                .style(move |_, status| neo::flat_btn(p, status)),
+        ].spacing(8);
+        #[cfg(windows)]
+        let path = path.push(button("Choose files…").on_press(Msg::ConvertPickFiles).padding([8, 12])
+            .style(move |_, status| neo::flat_btn(p, status)));
+        files = files.push(path);
+    }
+    if converter.jobs.is_empty() {
+        files = files.push(tx("Drop audio or video files here to add them to the batch.", 14.0, p.text_muted));
+    }
+
+    for job in &converter.jobs {
+        let filename = job.input.file_name().unwrap_or(job.input.as_os_str()).to_string_lossy();
+        let mut row = iced::widget::column![tx(filename.into_owned(), 14.0, p.text).font(bold())].spacing(5);
+        row = match &job.status {
+            Status::Queued => row.push(tx("Queued", 12.0, p.text_muted)),
+            Status::Cancelled => row.push(tx("Cancelled", 12.0, p.text_muted)),
+            Status::Working(None) => row.push(tx("Converting…", 12.0, p.primary)),
+            Status::Working(Some(progress)) => row.push(
+                iced::widget::progress_bar(0.0..=1.0, *progress).height(5)),
+            Status::Failed(error) => row.push(tx(error.clone(), 12.0, p.danger)),
+            Status::Complete(output) => row.push(
+                button(tx(format!("Show {}", output.file_name().unwrap_or(output.as_os_str()).to_string_lossy()),
+                          12.0, p.success))
+                    .on_press(Msg::Reveal(output.to_string_lossy().into_owned()))
+                    .padding([3, 6]).style(move |_, status| neo::flat_btn(p, status))),
+        };
+        files = files.push(container(row).width(Length::Fill).padding([8, 10])
+            .style(move |_| neo::panel(p.mantle, 9.0)));
+    }
+
+    let mut output = iced::widget::column![].spacing(8);
+    if busy {
+        output = output.push(tx(converter.preset.to_string(), 14.0, p.text));
+    } else {
+        let folder = row![
+            text_input("Save next to each source", &converter.output)
+                .on_input(Msg::ConvertOutput).padding(9)
+                .style(move |_, status| neo::input_style(p, status)),
+        ].spacing(8);
+        #[cfg(windows)]
+        let folder = folder.push(button("Choose folder…").on_press(Msg::ConvertPickFolder).padding([8, 12])
+            .style(move |_, status| neo::flat_btn(p, status)));
+        output = output.push(iced::widget::pick_list(Preset::ALL, Some(converter.preset), Msg::ConvertPreset).padding(8))
+            .push(folder);
+    }
+
+    let action = if busy {
+        button(if converter.cancelling { "Cancelling…" } else { "Cancel batch" })
+            .on_press_maybe((!converter.cancelling).then_some(Msg::ConvertCancel))
+    } else {
+        button("Convert files").on_press_maybe((!converter.jobs.is_empty()).then_some(Msg::ConvertStart))
+    }.padding([9, 14]).style(move |_, status| neo::accent_btn(p, status, 10.0));
+    let clear = button("Clear list")
+        .on_press_maybe((!busy && !converter.jobs.is_empty()).then_some(Msg::ConvertClear))
+        .padding([9, 14]).style(move |_, status| neo::flat_btn(p, status));
+
+    scroll(p, iced::widget::column![
+        tx("Convert media", 28.0, p.text).font(bold()),
+        section(p, "Files", files),
+        section(p, "Output", output),
+        row![action, clear].spacing(10),
+    ].spacing(16).padding(page_padding()))
 }
 
 fn settings_view(app: &App) -> E<'_> {
@@ -611,33 +862,12 @@ fn settings_view(app: &App) -> E<'_> {
         .align_y(Alignment::Center),
     );
 
-    // equalizer: vertical sliders like a real graphic EQ
-    let mut bands = row![].spacing(6).width(Length::Fill);
-    for i in 0..10 {
-        bands = bands.push(
-            iced::widget::column![
-                tx(format!("{:+.0}", app.settings.eq[i]), 11.0, p.text_muted),
-                vertical_slider(-12.0..=12.0, app.settings.eq[i], move |v| Msg::SetEqBand(i, v))
-                    .height(Length::Fixed(150.0))
-                    .style(move |_, s| neo::slider_style(p, s)),
-                tx(label_freq(EQ_FREQS[i]), 11.0, p.text_muted),
-            ]
-            .spacing(10)
-            .align_x(Alignment::Center)
-            .width(Length::Fill),
-        );
+    let mut visualizers = iced::widget::column![].spacing(4);
+    for viz in &BUILTIN_VIZ {
+        visualizers = visualizers.push(setting_row(
+            p, viz.name, app.settings.viz_id == viz.id, Msg::Patch(Patch::Viz(viz.id.into())),
+        ));
     }
-    let eq = iced::widget::column![
-        bands,
-        row![
-            tx("Preamp", 12.0, p.text_muted).width(Length::Fixed(56.0)),
-            slider(-12.0..=12.0, app.settings.preamp, Msg::SetPreamp).width(Length::Fill).style(move |_, s| neo::slider_style(p, s)),
-            tx(format!("{:+.0} dB", app.settings.preamp), 12.0, p.text_muted).width(Length::Fixed(56.0)),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    ]
-    .spacing(18);
 
     let mut themes = iced::widget::column![].spacing(6);
     for t in BUILTIN_THEMES.iter() {
@@ -678,7 +908,7 @@ fn settings_view(app: &App) -> E<'_> {
         tx("Settings", 28.0, p.text).font(bold()),
         section(p, "Library folders", folders),
         section(p, "Theme", themes),
-        section(p, "Equalizer (10-band)", eq),
+        section(p, "Now Playing visualizer", visualizers),
         section(p, "Playback", playback),
         section(p, "About", about),
     ]
@@ -739,9 +969,9 @@ fn dock(app: &App) -> E<'_> {
 
     let controls = row![
         neo::round_toggle(p, ic(Ico::Shuffle, 18.0, tint(shuffle)), shuffle, Msg::Patch(Patch::Shuffle(!shuffle)), 38.0),
-        neo::round_btn(p, ic(Ico::Prev, 18.0, p.text), Some(Msg::Prev), 40.0, 0.55),
+        neo::round_toggle(p, ic(Ico::Prev, 18.0, p.text), false, Msg::Prev, 40.0),
         play_pause_button(app, 54.0),
-        neo::round_btn(p, ic(Ico::Next, 18.0, p.text), Some(Msg::Next(false)), 40.0, 0.55),
+        neo::round_toggle(p, ic(Ico::Next, 18.0, p.text), false, Msg::Next(false), 40.0),
         neo::round_toggle(p, ic(repeat_icon, 18.0, tint(repeat_on)), repeat_on, Msg::Patch(Patch::Repeat(next_repeat)), 38.0),
     ]
     .spacing(14)
@@ -857,7 +1087,9 @@ fn queue_panel<'a>(app: &'a App) -> E<'a> {
 
 fn full_player<'a>(app: &'a App) -> E<'a> {
     let p = app.palette();
-    let Some(t) = current_track(app) else { return iced::widget::vertical_space().into() };
+    let Some(t) = current_track(app) else {
+        return empty_page(app, "Nothing playing", "Choose a track from your music library.", "Music library", Msg::Go(View::Songs));
+    };
     let art = app.cover(t.art_key.as_deref());
     let active = active_lyric(app);
     let lo = active.saturating_sub(6);
@@ -885,51 +1117,27 @@ fn full_player<'a>(app: &'a App) -> E<'a> {
     })
     .width(Length::Fill)
     .height(Length::Fill);
-    let controls = row![
-        neo::round_btn(p, ic(Ico::Prev, 22.0, p.text), Some(Msg::Prev), 54.0, 0.7),
-        play_pause_button(app, 74.0),
-        neo::round_btn(p, ic(Ico::Next, 22.0, p.text), Some(Msg::Next(false)), 54.0, 0.7),
-    ]
-    .spacing(24)
-    .align_y(Alignment::Center);
-    container(iced::widget::stack![
-        bg_viz,
-        container(
-            iced::widget::column![
-                row![
-                    iced::widget::horizontal_space(),
-                    neo::round_btn(p, ic(Ico::Down, 18.0, p.text), Some(Msg::ToggleFull), 42.0, 0.55),
-                ]
-                .padding(Padding::new(20.0)),
-                iced::widget::column![
-                    neo::raised(p, art_block(p, art, 240.0, false), 34.0, 1.0),
-                    tx(t.title.clone(), 26.0, p.text).font(bold()),
-                    tx(format!("{} · {}", t.artist, t.album), 13.0, p.text_muted),
-                    row![
-                        tx(fmt_time(app.time), 11.0, p.text_muted),
-                        slider(0.0..=app.dur.max(0.1), app.time.min(app.dur.max(0.1)), |v| Msg::SeekTo(v))
-                            .width(Length::Fill)
-                            .style(move |_, s| neo::slider_style(p, s)),
-                        tx(fmt_time(app.dur), 11.0, p.text_muted),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fixed(460.0)),
-                    controls,
-                    lyrics,
-                ]
-                .spacing(14)
-                .align_x(Alignment::Center),
-            ]
-            .spacing(4),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill),
-    ])
-    .width(Length::Fill)
+    let track = iced::widget::column![
+        art_block(p, art, 220.0, false),
+        tx(t.title.clone(), 30.0, p.text).font(bold()),
+        tx(format!("{} · {}", t.artist, t.album), 15.0, p.text_muted),
+        favourite_button(app, Tab::Music, &t.id),
+    ].spacing(12).align_x(Alignment::Center).width(Length::FillPortion(3));
+    let lyrics = container(
+        iced::widget::column![
+            tx("Lyrics", 17.0, p.text).font(bold()),
+            iced::widget::scrollable(lyrics).height(Length::Fill),
+        ].spacing(14),
+    )
+    .padding(20)
+    .width(Length::FillPortion(2))
     .height(Length::Fill)
-    .style(move |_| neo::veil(p))
-    .into()
+    .style(move |_| neo::panel(p.surface, 14.0));
+    let screen = iced::widget::column![
+        tx("Now Playing", 28.0, p.text).font(bold()),
+        row![track, lyrics].spacing(20).height(Length::Fill).align_y(Alignment::Center),
+    ].spacing(18).padding(page_padding());
+    iced::widget::stack![bg_viz, screen].width(Length::Fill).height(Length::Fill).into()
 }
 
 fn active_lyric(app: &App) -> usize {
@@ -1059,6 +1267,8 @@ fn video_view<'a>(app: &'a App) -> E<'a> {
                     hud_icon(Ico::Close, Msg::VideoClose),
                     tx(title, 14.0, hud_fg()),
                     iced::widget::horizontal_space(),
+                    app.video.as_ref().map(|video| favourite_button(app, Tab::Videos, &video.id))
+                        .unwrap_or_else(|| iced::widget::Space::new(0, 0).into()),
                     hud_icon(Ico::Full, Msg::VideoFullscreen),
                 ]
                 .spacing(8)
