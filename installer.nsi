@@ -1,6 +1,6 @@
 ; Ronova installer (NSIS 3, Modern UI 2)
 ;
-; Build:  makensis /DVERSION=1.3.0 installer.nsi     (VERSION must be numeric x.y.z)
+; Build:  makensis /DVERSION=1.4.0 installer.nsi     (VERSION must be numeric x.y.z)
 ; Expects dist\ronova.exe, dist\README.txt and dist\libmpv-2.dll.
 ;
 ; What it does: installs to Program Files, adds Start menu (+ optional desktop)
@@ -20,7 +20,7 @@ SetCompressor /SOLID lzma
 !define APP_KEY "Software\${APPNAME}"
 
 !ifndef VERSION
-  !define VERSION "1.3.0"
+  !define VERSION "1.4.0"
 !endif
 
 Name "${APPNAME}"
@@ -65,6 +65,26 @@ Function LaunchUnelevated
   Exec '"$WINDIR\explorer.exe" "$INSTDIR\${EXE}"'
 FunctionEnd
 
+!macro EnsureClosed
+  check_executable:
+    ; OPEN_EXISTING with GENERIC_WRITE probes the installed executable without
+    ; creating or modifying it. Windows rejects write access to a running image.
+    System::Call 'kernel32::CreateFileW(w "$INSTDIR\${EXE}", i 0x40000000, i 7, p 0, i 3, i 0x80, p 0) p .r0 ?e'
+    Pop $1
+    IntCmp $0 -1 executable_unavailable
+    System::Call 'kernel32::CloseHandle(p r0)'
+    Goto executable_ready
+  executable_unavailable:
+    ; ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND on a fresh install.
+    StrCmp $1 2 executable_ready
+    StrCmp $1 3 executable_ready
+    DetailPrint "Cannot open the installed Ronova executable for writing (Windows error $1)."
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Cannot replace or remove Ronova (Windows error $1). If Ronova is open, choose Quit from the tray icon, then click Retry." /SD IDCANCEL IDRETRY check_executable
+    SetErrorLevel 1
+    Abort
+  executable_ready:
+!macroend
+
 !macro Assoc EXT PROGID
   WriteRegStr HKLM "Software\Classes\.${EXT}\OpenWithProgids" "Ronova.${PROGID}" ""
   WriteRegStr HKLM "${APP_KEY}\Capabilities\FileAssociations" ".${EXT}" "Ronova.${PROGID}"
@@ -86,26 +106,24 @@ Function .onInit
   StrCmp $R0 0 +2
     Abort
 
-  ; ask a running Ronova to close so its files can be replaced (upgrade case)
-  nsExec::Exec 'taskkill /IM ${EXE}'
-  Pop $0
-  Sleep 800
 FunctionEnd
 
 Function un.onInit
   SetRegView 64
-  nsExec::Exec 'taskkill /IM ${EXE}'
-  Pop $0
-  Sleep 500
 FunctionEnd
 
 ; --------------------------------------------------------------- sections ---
 
 Section "Ronova (required)" SecMain
   SectionIn RO
+  !insertmacro EnsureClosed
   SetOutPath "$INSTDIR"
   SetOverwrite on
+  ClearErrors
   File "dist\${EXE}"
+  IfErrors 0 +3
+  SetErrorLevel 1
+  Abort "Could not install the Ronova executable."
   File "assets\icon.ico"
   File "dist\libmpv-2.dll"
   File "dist\README.txt"
@@ -189,7 +207,12 @@ LangString DESC_Assoc ${LANG_ENGLISH} "Add Ronova to the Open with list and Defa
 ; -------------------------------------------------------------- uninstall ---
 
 Section "Uninstall"
+  !insertmacro EnsureClosed
+  ClearErrors
   Delete "$INSTDIR\${EXE}"
+  IfErrors 0 +3
+  SetErrorLevel 1
+  Abort "Could not remove the Ronova executable."
   Delete "$INSTDIR\icon.ico"
   Delete "$INSTDIR\libmpv-2.dll"
   Delete "$INSTDIR\README.txt"

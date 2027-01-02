@@ -52,7 +52,7 @@ cargo test --locked load_render_seek_and_close -- --ignored
 ## Build with GitHub Actions
 
 Push this folder to a GitHub repo. The workflow (`.github/workflows/build.yml`) builds on
-`windows-latest`, downloads a fresh `libmpv-2.dll`, and produces
+`windows-latest`, verifies the SHA-256 of a pinned libmpv archive, and produces
 `Ronova-Setup-<version>.exe` (NSIS installer; the version is read from `Cargo.toml`).
 Download it from the run's **Artifacts** (or from the Release, for `v*` tags).
 The build fails if the installer cannot be produced.
@@ -62,7 +62,8 @@ The build fails if the installer cannot be produced.
 - Installs to `C:\Program Files\Ronova`, adds Start menu (and optional desktop) shortcuts.
 - Optional "Open with" / Default apps registration for audio and video files
   (your current default players are not changed).
-- Upgrades in place: run a newer setup over an older install; library and settings are kept.
+- Upgrades in place: choose **Quit** from the Ronova tray menu before running the newer setup.
+- Quit Ronova from the tray menu before uninstalling. Silent setup and uninstall exit with code 1 if the installed executable is locked.
 - Uninstall from Settings → Apps; it asks before deleting `%APPDATA%\ronova`.
 - Unsigned, so Windows SmartScreen may show "Windows protected your PC": More info → Run anyway.
 

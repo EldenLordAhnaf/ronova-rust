@@ -41,17 +41,17 @@ jobs:
         shell: pwsh
 
       - name: Fetch libmpv-2.dll (for video playback)
-        id: mpv
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $headers = @{ "User-Agent" = "ronova-build" }
-          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest" -Headers $headers
-          $asset = $rel.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-v3-.*\.7z$" } | Select-Object -First 1
-          if (-not $asset) { throw "no mpv-dev asset found" }
-          Write-Host "Downloading $($asset.name)"
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "mpv-dev.7z" -Headers $headers
+          # Pin the upstream archive that supplied the v1.3.0 DLL.
+          $tag = "2027-01-02-d24e7fb002"
+          $asset = "mpv-dev-x86_64-v3-20270102-git-d24e7fb002.7z"
+          $sha256 = "2192c4a18bc43186a52000e9a8c5b7b78d5bdb1c16f6e200be6b9cab83543fb7"
+          Invoke-WebRequest -Uri "https://github.com/zhongfly/mpv-winbuild/releases/download/$tag/$asset" -OutFile "mpv-dev.7z"
+          $actual = (Get-FileHash -LiteralPath "mpv-dev.7z" -Algorithm SHA256).Hash
+          if ($actual -ne $sha256) { throw "SHA-256 mismatch for $asset (got $actual)" }
           7z x -y mpv-dev.7z -o"mpv-dev" | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "Could not extract the libmpv download" }
           $dll = Get-ChildItem -Recurse -Path "mpv-dev" -Filter "libmpv-2.dll" | Select-Object -First 1
@@ -104,13 +104,34 @@ jobs:
         run: |
           $setup = (Resolve-Path "Ronova-Setup-${{ steps.ver.outputs.version }}.exe").Path
           $dir = Join-Path $env:RUNNER_TEMP "ronova-install"
-          Start-Process -FilePath $setup -ArgumentList "/S", "/D=$dir" -Wait
-          if (-not (Test-Path "$dir\ronova.exe")) { throw "ronova.exe missing after install" }
+          $exe = Join-Path $dir "ronova.exe"
+          $uninstaller = Join-Path $dir "uninstall.exe"
+          $install = Start-Process -FilePath $setup -ArgumentList "/S", "/D=$dir" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Install failed with exit code $($install.ExitCode)" }
+          if (-not (Test-Path $exe)) { throw "ronova.exe missing after install" }
           if (-not (Test-Path "$dir\libmpv-2.dll")) { throw "libmpv-2.dll missing after install" }
-          if (-not (Test-Path "$dir\uninstall.exe")) { throw "uninstall.exe missing after install" }
+          if (-not (Test-Path $uninstaller)) { throw "uninstall.exe missing after install" }
           Write-Host "Install OK"
-          Start-Process -FilePath "$dir\uninstall.exe" -ArgumentList "/S", "_?=$dir" -Wait
-          if (Test-Path "$dir\ronova.exe") { throw "ronova.exe still present after uninstall" }
+
+          $before = (Get-FileHash -LiteralPath $exe).Hash
+          $lock = [System.IO.File]::Open($exe, 'Open', 'Read', 'None')
+          try {
+            $blockedUpgrade = Start-Process -FilePath $setup -ArgumentList "/S", "/D=$dir" -Wait -PassThru
+            if ($blockedUpgrade.ExitCode -ne 1) { throw "Expected the locked upgrade to exit 1, got $($blockedUpgrade.ExitCode)" }
+            $blockedUninstall = Start-Process -FilePath $uninstaller -ArgumentList "/S", "_?=$dir" -Wait -PassThru
+            if ($blockedUninstall.ExitCode -ne 1) { throw "Expected the locked uninstall to exit 1, got $($blockedUninstall.ExitCode)" }
+          } finally {
+            $lock.Dispose()
+          }
+          if ((Get-FileHash -LiteralPath $exe).Hash -ne $before) { throw "ronova.exe changed while locked" }
+          if (-not (Test-Path $uninstaller)) { throw "uninstall.exe was removed while ronova.exe was locked" }
+          Write-Host "Locked upgrade and uninstall rejected"
+
+          $upgrade = Start-Process -FilePath $setup -ArgumentList "/S", "/D=$dir" -Wait -PassThru
+          if ($upgrade.ExitCode -ne 0) { throw "Upgrade after unlocking failed with exit code $($upgrade.ExitCode)" }
+          $uninstall = Start-Process -FilePath $uninstaller -ArgumentList "/S", "_?=$dir" -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0) { throw "Uninstall failed with exit code $($uninstall.ExitCode)" }
+          if (Test-Path $exe) { throw "ronova.exe still present after uninstall" }
           Write-Host "Uninstall OK"
 
       - name: Upload installer
